@@ -1,5 +1,11 @@
 """ToolGate: Deterministic LLM tool-call proxy, schema firewall, and chaos replay harness."""
 
+from toolgate.mock_upstream import (
+    MockResponseSpec,
+    MockUpstreamConfig,
+    MockUpstreamServer,
+    RecordedRequest,
+)
 from toolgate.models import (
     BudgetPolicy,
     CapabilityPolicy,
@@ -30,6 +36,12 @@ from toolgate.models import (
     ToolDefinition,
     ToolFunctionSpec,
 )
+from toolgate.proxy import (
+    ProxyConfig,
+    StreamTelemetry,
+    TimingHooks,
+    ToolGateProxy,
+)
 from toolgate.sse_codec import (
     SSECodec,
     SSEDecodeError,
@@ -58,10 +70,15 @@ __all__ = [
     "ChatCompletionResponse",
     "ChatMessage",
     "EgressRule",
+    "MockResponseSpec",
+    "MockUpstreamConfig",
+    "MockUpstreamServer",
     "PathRule",
     "PolicyAction",
     "PolicyDecision",
+    "ProxyConfig",
     "ProxyMode",
+    "RecordedRequest",
     "RedactionRule",
     "SSECodec",
     "SSEDecodeError",
@@ -74,12 +91,15 @@ __all__ = [
     "SchemaValidationResult",
     "StreamChoice",
     "StreamChunkDelta",
+    "StreamTelemetry",
+    "TimingHooks",
     "TimingMetrics",
     "TokenUsage",
     "ToolCall",
     "ToolCallFunction",
     "ToolDefinition",
     "ToolFunctionSpec",
+    "ToolGateProxy",
     "__version__",
     "aiter_sse_events",
     "encode_sse_comment",
