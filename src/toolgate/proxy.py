@@ -8,8 +8,9 @@ import json
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -17,8 +18,15 @@ import aiohttp
 from aiohttp import web
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from toolgate.models import ChatCompletionRequest, ProxyMode, SSEEvent, TimingMetrics
-from toolgate.sse_codec import SSEDecoder, SSEDecodeError, SSEFrameTooLargeError
+from toolgate.cassette_store import CassetteRecord, CassetteStore
+from toolgate.models import (
+    CassetteChunk,
+    ChatCompletionRequest,
+    ProxyMode,
+    SSEEvent,
+    TimingMetrics,
+)
+from toolgate.sse_codec import SSEDecodeError, SSEDecoder, SSEFrameTooLargeError
 
 _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
     {
@@ -77,25 +85,73 @@ def _filter_request_headers(
     return filtered
 
 
+def _strip_upstream_response_headers(
+    headers: Mapping[str, str] | CIMultiDictProxy[str] | Sequence[tuple[str, str]],
+    *,
+    strip_content_length: bool = True,
+) -> list[tuple[str, str]]:
+    items = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
+    conn_tokens: set[str] = set()
+    for name, value in items:
+        if name.lower() == "connection":
+            for part in value.split(","):
+                token = part.strip().lower()
+                if token:
+                    conn_tokens.add(token)
+    skip = _HOP_BY_HOP_HEADERS | conn_tokens | {"content-encoding"}
+    if strip_content_length:
+        skip = skip | {"content-length"}
+    return [
+        (name, value)
+        for name, value in items
+        if name.lower() not in skip and not name.lower().startswith("x-toolgate-")
+    ]
+
+
+def _apply_proxy_headers(
+    filtered: CIMultiDict[str],
+    *,
+    request_id: str | None,
+    mode: ProxyMode | None,
+    expose_proxy_headers: bool,
+    cassette_key: str | None = None,
+    cassette_hit: bool | None = None,
+) -> None:
+    if not expose_proxy_headers:
+        return
+    if request_id is not None:
+        filtered["X-ToolGate-Request-Id"] = request_id
+    if mode is not None:
+        filtered["X-ToolGate-Mode"] = mode.value
+    if cassette_key is not None:
+        filtered["X-ToolGate-Cassette-Key"] = cassette_key
+    if cassette_hit is not None:
+        filtered["X-ToolGate-Cassette-Hit"] = "true" if cassette_hit else "false"
+
+
 def _filter_response_headers(
-    headers: CIMultiDictProxy[str],
+    headers: Mapping[str, str] | CIMultiDictProxy[str] | Sequence[tuple[str, str]],
     *,
     request_id: str,
     mode: ProxyMode,
     expose_proxy_headers: bool,
     strip_content_length: bool,
+    cassette_key: str | None = None,
+    cassette_hit: bool | None = None,
 ) -> CIMultiDict[str]:
-    skip = _HOP_BY_HOP_HEADERS | _extract_connection_tokens(headers) | {"content-encoding"}
-    if strip_content_length:
-        skip = skip | {"content-length"}
     filtered: CIMultiDict[str] = CIMultiDict()
-    for name, value in headers.items():
-        if name.lower() in skip:
-            continue
+    for name, value in _strip_upstream_response_headers(
+        headers, strip_content_length=strip_content_length
+    ):
         filtered.add(name, value)
-    if expose_proxy_headers:
-        filtered["X-ToolGate-Request-Id"] = request_id
-        filtered["X-ToolGate-Mode"] = mode.value
+    _apply_proxy_headers(
+        filtered,
+        request_id=request_id,
+        mode=mode,
+        expose_proxy_headers=expose_proxy_headers,
+        cassette_key=cassette_key,
+        cassette_hit=cassette_hit,
+    )
     return filtered
 
 
@@ -108,12 +164,18 @@ def _json_error(
     request_id: str | None = None,
     mode: ProxyMode | None = None,
     expose_proxy_headers: bool = True,
+    cassette_key: str | None = None,
+    cassette_hit: bool | None = None,
 ) -> web.Response:
-    headers: dict[str, str] = {}
-    if expose_proxy_headers and request_id is not None:
-        headers["X-ToolGate-Request-Id"] = request_id
-    if expose_proxy_headers and mode is not None:
-        headers["X-ToolGate-Mode"] = mode.value
+    headers: CIMultiDict[str] = CIMultiDict()
+    _apply_proxy_headers(
+        headers,
+        request_id=request_id,
+        mode=mode,
+        expose_proxy_headers=expose_proxy_headers,
+        cassette_key=cassette_key,
+        cassette_hit=cassette_hit,
+    )
     return web.json_response(
         {"error": {"message": message, "type": error_type, "code": code}},
         status=status,
@@ -133,10 +195,14 @@ async def _invoke_hook(hook: Callable[..., Any] | None, *args: Any) -> None:
 class ProxyConfig:
     """Configuration for :class:`ToolGateProxy`."""
 
-    upstream_url: str
+    upstream_url: str | None = None
     host: str = "127.0.0.1"
     port: int = 0
     mode: ProxyMode = ProxyMode.PASSTHROUGH
+    cassette_path: str | Path | None = None
+    strict_replay: bool = True
+    replay_timing_scale: float = 0.0
+    record_error_responses: bool = False
     connect_timeout_s: float = 10.0
     read_timeout_s: float | None = 300.0
     total_timeout_s: float | None = None
@@ -145,14 +211,29 @@ class ProxyConfig:
     expose_proxy_headers: bool = True
 
     def __post_init__(self) -> None:
-        normalized_url = _validate_upstream_url(self.upstream_url)
-        object.__setattr__(self, "upstream_url", normalized_url)
+        if not isinstance(self.mode, ProxyMode):
+            raise ValueError("ProxyConfig.mode must be a ProxyMode")
+        if self.upstream_url is None:
+            if self.mode != ProxyMode.REPLAY:
+                raise ValueError(
+                    "ProxyConfig.upstream_url is required unless mode is 'replay'"
+                )
+        else:
+            normalized_url = _validate_upstream_url(self.upstream_url)
+            object.__setattr__(self, "upstream_url", normalized_url)
         if not isinstance(self.host, str) or not self.host.strip():
             raise ValueError("ProxyConfig.host must be a non-empty string")
         if isinstance(self.port, bool) or not (0 <= self.port <= 65535):
             raise ValueError(f"ProxyConfig.port must be 0..65535, got {self.port}")
-        if not isinstance(self.mode, ProxyMode):
-            raise ValueError("ProxyConfig.mode must be a ProxyMode")
+        if self.cassette_path is not None and isinstance(self.cassette_path, str):
+            if not self.cassette_path.strip():
+                raise ValueError("ProxyConfig.cassette_path must not be empty")
+        if not isinstance(self.strict_replay, bool):
+            raise ValueError("ProxyConfig.strict_replay must be a bool")
+        if not isinstance(self.record_error_responses, bool):
+            raise ValueError("ProxyConfig.record_error_responses must be a bool")
+        if isinstance(self.replay_timing_scale, bool) or self.replay_timing_scale < 0:
+            raise ValueError("ProxyConfig.replay_timing_scale must be >= 0")
         if self.connect_timeout_s <= 0:
             raise ValueError("ProxyConfig.connect_timeout_s must be > 0")
         if self.read_timeout_s is not None and self.read_timeout_s <= 0:
@@ -186,6 +267,8 @@ class StreamTelemetry:
     done_received: bool = False
     incomplete_frame: bool = False
     error: str | None = None
+    cassette_key: str | None = None
+    cassette_hit: bool | None = None
 
     @property
     def ttft_ms(self) -> float | None:
@@ -231,6 +314,8 @@ class StreamTelemetry:
             "done_received": self.done_received,
             "incomplete_frame": self.incomplete_frame,
             "error": self.error,
+            "cassette_key": self.cassette_key,
+            "cassette_hit": self.cassette_hit,
         }
 
 
@@ -253,9 +338,16 @@ class ToolGateProxy:
         config: ProxyConfig,
         *,
         hooks: TimingHooks | None = None,
+        cassette_store: CassetteStore | None = None,
     ) -> None:
+        if cassette_store is not None and config.cassette_path is not None:
+            raise ValueError(
+                "Provide either ProxyConfig.cassette_path or cassette_store, not both"
+            )
         self.config = config
         self.hooks = hooks or TimingHooks()
+        self._external_cassette_store = cassette_store
+        self._owned_cassette_store: CassetteStore | None = None
         self._app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -263,6 +355,11 @@ class ToolGateProxy:
         self._client_session: aiohttp.ClientSession | None = None
         self._telemetry_history: deque[StreamTelemetry] = deque()
         self._telemetry_by_id: dict[str, StreamTelemetry] = {}
+
+    @property
+    def cassette_store(self) -> CassetteStore | None:
+        """Active :class:`CassetteStore` bound to this proxy, if any."""
+        return self._external_cassette_store or self._owned_cassette_store
 
     @property
     def app(self) -> web.Application:
@@ -309,6 +406,11 @@ class ToolGateProxy:
         """Start the reverse proxy HTTP server on the configured host and port."""
         if self.is_running:
             return
+        if (
+            self._external_cassette_store is None
+            and self.config.cassette_path is not None
+        ):
+            self._owned_cassette_store = CassetteStore(self.config.cassette_path)
         runner = web.AppRunner(self._app, access_log=None)
         await runner.setup()
         try:
@@ -322,6 +424,9 @@ class ToolGateProxy:
             self._bound_port = int(addresses[0][1])
         except Exception:
             await runner.cleanup()
+            if self._owned_cassette_store is not None:
+                self._owned_cassette_store.close()
+                self._owned_cassette_store = None
             raise
 
     async def stop(self) -> None:
@@ -335,6 +440,9 @@ class ToolGateProxy:
         if self._client_session is not None:
             await self._client_session.close()
             self._client_session = None
+        if self._owned_cassette_store is not None:
+            self._owned_cassette_store.close()
+            self._owned_cassette_store = None
 
     async def __aenter__(self) -> ToolGateProxy:
         await self.start()
@@ -353,7 +461,13 @@ class ToolGateProxy:
         return app
 
     async def _on_app_startup(self, app: web.Application) -> None:
-        self._ensure_client_session()
+        if self._should_init_upstream_session():
+            self._ensure_client_session()
+
+    def _should_init_upstream_session(self) -> bool:
+        if self.config.mode != ProxyMode.REPLAY:
+            return True
+        return not self.config.strict_replay and self.config.upstream_url is not None
 
     async def _on_app_cleanup(self, app: web.Application) -> None:
         if self._client_session is not None and not self._client_session.closed:
@@ -397,8 +511,20 @@ class ToolGateProxy:
         )
 
     async def _handle_passthrough(self, request: web.Request) -> web.Response:
-        session = self._ensure_client_session()
         request_id = f"tg-{uuid.uuid4().hex[:16]}"
+        if (
+            self.config.mode == ProxyMode.REPLAY
+            and (self.config.strict_replay or self.config.upstream_url is None)
+        ):
+            return _json_error(
+                "Upstream HTTP requests are disabled in offline replay mode",
+                status=503,
+                code="offline_replay_mode",
+                request_id=request_id,
+                mode=self.config.mode,
+                expose_proxy_headers=self.config.expose_proxy_headers,
+            )
+        session = self._ensure_client_session()
         raw_body = await request.read()
         fwd_headers = _filter_request_headers(request.headers)
         target_url = self._build_target_url(request)
@@ -470,6 +596,8 @@ class ToolGateProxy:
             request_id=telemetry.request_id,
             mode=self.config.mode,
             expose_proxy_headers=self.config.expose_proxy_headers,
+            cassette_key=telemetry.cassette_key,
+            cassette_hit=telemetry.cassette_hit,
         )
 
     async def _handle_chat_completions(self, request: web.Request) -> web.StreamResponse:
@@ -486,7 +614,8 @@ class ToolGateProxy:
             bytes_in=len(raw_body),
         )
 
-        if self.config.mode != ProxyMode.PASSTHROUGH:
+        store = self.cassette_store
+        if self.config.mode != ProxyMode.PASSTHROUGH and store is None:
             return await self._error_response(
                 telemetry,
                 status=501,
@@ -517,7 +646,35 @@ class ToolGateProxy:
             )
 
         telemetry.stream = chat_req.stream
+        if store is not None and self.config.mode in (
+            ProxyMode.RECORD,
+            ProxyMode.REPLAY,
+        ):
+            telemetry.cassette_key = store.key_for(payload)
+
         await _invoke_hook(self.hooks.on_request_start, telemetry)
+
+        if self.config.mode == ProxyMode.REPLAY:
+            assert store is not None and telemetry.cassette_key is not None
+            record = store.get(telemetry.cassette_key, strict=False)
+            if record is not None:
+                telemetry.cassette_hit = True
+                return await self._serve_replayed_record(request, record, telemetry)
+
+            telemetry.cassette_hit = False
+            if self.config.strict_replay or self.config.upstream_url is None:
+                return await self._error_response(
+                    telemetry,
+                    status=404,
+                    message=(
+                        f"Cassette miss in strict replay mode for key "
+                        f"'{telemetry.cassette_key}'"
+                    ),
+                    code="cassette_miss",
+                    error_type="cassette_error",
+                )
+        elif self.config.mode == ProxyMode.RECORD:
+            telemetry.cassette_hit = False
 
         session = self._ensure_client_session()
         fwd_headers = _filter_request_headers(
@@ -538,22 +695,74 @@ class ToolGateProxy:
 
                 content_type = upstream_resp.headers.get("Content-Type", "").lower()
                 is_sse = "text/event-stream" in content_type and upstream_resp.status < 400
-                if is_sse:
-                    proxy_resp = await self._stream_upstream_sse(
-                        request, upstream_resp, telemetry
+                should_record = (
+                    self.config.mode == ProxyMode.RECORD
+                    and store is not None
+                    and (
+                        200 <= upstream_resp.status < 300
+                        or self.config.record_error_responses
                     )
+                )
+                if is_sse:
+                    recorded_chunks: list[CassetteChunk] | None = (
+                        [] if should_record else None
+                    )
+                    proxy_resp = await self._stream_upstream_sse(
+                        request,
+                        upstream_resp,
+                        telemetry,
+                        recorded_chunks=recorded_chunks,
+                    )
+                    if (
+                        should_record
+                        and store is not None
+                        and recorded_chunks is not None
+                        and not telemetry.incomplete_frame
+                        and telemetry.error is None
+                    ):
+                        store.record_stream(
+                            payload,
+                            recorded_chunks,
+                            status_code=upstream_resp.status,
+                            content_type=upstream_resp.headers.get(
+                                "Content-Type", "text/event-stream; charset=utf-8"
+                            ),
+                            headers=_strip_upstream_response_headers(
+                                upstream_resp.headers, strip_content_length=True
+                            ),
+                            duration_ms=telemetry.total_ms or 0.0,
+                            metadata={
+                                "done_received": telemetry.done_received,
+                                "sse_event_count": telemetry.sse_event_count,
+                            },
+                        )
                     await self._finalize_telemetry(telemetry)
                     return proxy_resp
 
                 body = await upstream_resp.read()
                 telemetry.bytes_out = len(body)
                 telemetry.stream_end_us = _now_us()
+                if should_record and store is not None:
+                    store.record_response(
+                        payload,
+                        body,
+                        status_code=upstream_resp.status,
+                        content_type=upstream_resp.headers.get(
+                            "Content-Type", "application/json; charset=utf-8"
+                        ),
+                        headers=_strip_upstream_response_headers(
+                            upstream_resp.headers, strip_content_length=True
+                        ),
+                        duration_ms=telemetry.total_ms or 0.0,
+                    )
                 resp_headers = _filter_response_headers(
                     upstream_resp.headers,
                     request_id=request_id,
                     mode=self.config.mode,
                     expose_proxy_headers=self.config.expose_proxy_headers,
                     strip_content_length=True,
+                    cassette_key=telemetry.cassette_key,
+                    cassette_hit=telemetry.cassette_hit,
                 )
                 await self._finalize_telemetry(telemetry)
                 return web.Response(
@@ -595,11 +804,125 @@ class ToolGateProxy:
                 request.transport.close()
         return proxy_resp
 
+    async def _process_sse_chunk(
+        self,
+        decoder: SSEDecoder,
+        raw_chunk: bytes,
+        chunk_us: int,
+        telemetry: StreamTelemetry,
+    ) -> None:
+        events = decoder.feed(raw_chunk)
+        for event in events:
+            telemetry.sse_event_count += 1
+            if event.is_done:
+                telemetry.done_received = True
+                continue
+            telemetry.token_chunk_count += 1
+            is_first = telemetry.timing.first_token_us is None
+            telemetry.timing.record_chunk(chunk_us)
+            if is_first:
+                await _invoke_hook(
+                    self.hooks.on_first_token, telemetry, event, chunk_us
+                )
+            await _invoke_hook(self.hooks.on_chunk, telemetry, event, chunk_us)
+
+    def _finalize_sse_decoder(
+        self, decoder: SSEDecoder, telemetry: StreamTelemetry
+    ) -> None:
+        trailing = decoder.finish()
+        for event in trailing:
+            telemetry.sse_event_count += 1
+            if event.is_done:
+                telemetry.done_received = True
+        telemetry.incomplete_frame = decoder.has_incomplete_frame
+        telemetry.stream_end_us = _now_us()
+
+    async def _serve_replayed_record(
+        self,
+        request: web.Request,
+        record: CassetteRecord,
+        telemetry: StreamTelemetry,
+    ) -> web.StreamResponse:
+        telemetry.status_code = record.status_code
+        resp_headers = _filter_response_headers(
+            record.headers,
+            request_id=telemetry.request_id,
+            mode=self.config.mode,
+            expose_proxy_headers=self.config.expose_proxy_headers,
+            strip_content_length=True,
+            cassette_key=telemetry.cassette_key,
+            cassette_hit=telemetry.cassette_hit,
+        )
+        if "Content-Type" not in resp_headers and record.content_type:
+            resp_headers["Content-Type"] = record.content_type
+
+        if not record.is_stream:
+            telemetry.bytes_out = len(record.body)
+            telemetry.stream_end_us = _now_us()
+            await self._finalize_telemetry(telemetry)
+            return web.Response(
+                status=record.status_code,
+                headers=resp_headers,
+                body=record.body,
+            )
+
+        proxy_resp = web.StreamResponse(
+            status=record.status_code,
+            headers=resp_headers,
+        )
+        await proxy_resp.prepare(request)
+
+        decoder = SSEDecoder(max_frame_bytes=self.config.max_frame_bytes)
+        scale = self.config.replay_timing_scale
+        origin_us = telemetry.timing.request_start_us
+        try:
+            for chunk in record.chunks:
+                if scale > 0.0 and chunk.offset_ms > 0.0:
+                    target_us = origin_us + int(chunk.offset_ms * scale * 1000.0)
+                    remaining_us = target_us - _now_us()
+                    if remaining_us > 0:
+                        await asyncio.sleep(remaining_us / 1_000_000.0)
+                chunk_us = _now_us()
+                try:
+                    await self._process_sse_chunk(
+                        decoder, chunk.raw_sse, chunk_us, telemetry
+                    )
+                except (SSEDecodeError, SSEFrameTooLargeError) as exc:
+                    self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                    await self._finalize_telemetry(telemetry)
+                    return proxy_resp
+
+                await proxy_resp.write(chunk.raw_sse)
+                telemetry.bytes_out += len(chunk.raw_sse)
+
+            try:
+                self._finalize_sse_decoder(decoder, telemetry)
+            except SSEDecodeError as exc:
+                self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                await self._finalize_telemetry(telemetry)
+                return proxy_resp
+
+            await proxy_resp.write_eof()
+            await self._finalize_telemetry(telemetry)
+            return proxy_resp
+        except ConnectionResetError:
+            self._abort_stream(
+                request,
+                proxy_resp,
+                telemetry,
+                "Client disconnected during stream",
+                force_close=False,
+            )
+            await self._finalize_telemetry(telemetry)
+            return proxy_resp
+
     async def _stream_upstream_sse(
         self,
         request: web.Request,
         upstream_resp: aiohttp.ClientResponse,
         telemetry: StreamTelemetry,
+        *,
+        recorded_chunks: list[CassetteChunk] | None = None,
     ) -> web.StreamResponse:
         resp_headers = _filter_response_headers(
             upstream_resp.headers,
@@ -607,6 +930,8 @@ class ToolGateProxy:
             mode=self.config.mode,
             expose_proxy_headers=self.config.expose_proxy_headers,
             strip_content_length=True,
+            cassette_key=telemetry.cassette_key,
+            cassette_hit=telemetry.cassette_hit,
         )
         proxy_resp = web.StreamResponse(
             status=upstream_resp.status,
@@ -622,39 +947,30 @@ class ToolGateProxy:
                     continue
                 chunk_us = _now_us()
                 try:
-                    events = decoder.feed(raw_chunk)
+                    await self._process_sse_chunk(decoder, raw_chunk, chunk_us, telemetry)
                 except (SSEDecodeError, SSEFrameTooLargeError) as exc:
                     return self._abort_stream(request, proxy_resp, telemetry, str(exc))
 
-                for event in events:
-                    telemetry.sse_event_count += 1
-                    if event.is_done:
-                        telemetry.done_received = True
-                        continue
-                    telemetry.token_chunk_count += 1
-                    is_first = telemetry.timing.first_token_us is None
-                    telemetry.timing.record_chunk(chunk_us)
-                    if is_first:
-                        await _invoke_hook(
-                            self.hooks.on_first_token, telemetry, event, chunk_us
+                if recorded_chunks is not None:
+                    offset_ms = max(
+                        0.0, (chunk_us - telemetry.timing.request_start_us) / 1000.0
+                    )
+                    recorded_chunks.append(
+                        CassetteChunk(
+                            index=len(recorded_chunks),
+                            offset_ms=offset_ms,
+                            raw_sse=raw_chunk,
                         )
-                    await _invoke_hook(self.hooks.on_chunk, telemetry, event, chunk_us)
+                    )
 
                 await proxy_resp.write(raw_chunk)
                 telemetry.bytes_out += len(raw_chunk)
 
             try:
-                trailing = decoder.finish()
+                self._finalize_sse_decoder(decoder, telemetry)
             except SSEDecodeError as exc:
                 return self._abort_stream(request, proxy_resp, telemetry, str(exc))
 
-            for event in trailing:
-                telemetry.sse_event_count += 1
-                if event.is_done:
-                    telemetry.done_received = True
-
-            telemetry.incomplete_frame = decoder.has_incomplete_frame
-            telemetry.stream_end_us = _now_us()
             await proxy_resp.write_eof()
             return proxy_resp
         except asyncio.TimeoutError:

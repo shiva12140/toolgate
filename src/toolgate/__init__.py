@@ -1,5 +1,16 @@
 """ToolGate: Deterministic LLM tool-call proxy, schema firewall, and chaos replay harness."""
 
+from toolgate.cassette_store import (
+    CassetteCorruptionError,
+    CassetteError,
+    CassetteMissError,
+    CassetteRecord,
+    CassetteStore,
+    CassetteSummary,
+    canonical_request_json,
+    compute_cassette_key,
+    normalize_request_payload,
+)
 from toolgate.mock_upstream import (
     MockResponseSpec,
     MockUpstreamConfig,
@@ -62,6 +73,12 @@ __all__ = [
     "BudgetPolicy",
     "CapabilityPolicy",
     "CassetteChunk",
+    "CassetteCorruptionError",
+    "CassetteError",
+    "CassetteMissError",
+    "CassetteRecord",
+    "CassetteStore",
+    "CassetteSummary",
     "ChaosConfig",
     "ChaosFaultType",
     "ChatChoice",
@@ -102,9 +119,12 @@ __all__ = [
     "ToolGateProxy",
     "__version__",
     "aiter_sse_events",
+    "canonical_request_json",
+    "compute_cassette_key",
     "encode_sse_comment",
     "encode_sse_done",
     "encode_sse_event",
     "encode_sse_json",
     "iter_sse_events",
+    "normalize_request_payload",
 ]

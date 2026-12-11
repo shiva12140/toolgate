@@ -2,23 +2,23 @@
 
 Deterministic streaming LLM tool-call proxy, schema firewall, and chaos replay harness (`shiva12140/toolgate`).
 
-> **Status — Milestone 2 (Async Streaming Reverse Proxy & In-Process Mock Upstream):**
-> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, and `toolgate.proxy`.
+> **Status — Milestone 3 (Content-Addressed SQLite Cassette Recorder & Offline Replay):**
+> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, and `toolgate.cassette_store`.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Agent["Agent Client (httpx / OpenAI SDK)"] -->|"POST /v1/chat/completions"| Proxy["ToolGateProxy (Milestone 2)"]
+    Agent["Agent Client (httpx / OpenAI SDK)"] -->|"POST /v1/chat/completions"| Proxy["ToolGateProxy (Passthrough / Record / Replay)"]
     Proxy -->|"Incremental frame & UTF-8 check"| Codec["SSECodec & SSEDecoder (Milestone 1)"]
     Proxy -->|"Microsecond TTFT / TPOT hooks"| Telemetry["TimingHooks & StreamTelemetry (Milestone 2)"]
-    Proxy -->|"HTTP / SSE passthrough"| Upstream["MockUpstreamServer / LLM Upstream (Milestone 2)"]
-    Proxy -.->|"Planned: Record / Replay"| Cassette["SQLite WAL Cassette Store (Planned)"]
+    Proxy -->|"SHA-256 record & offline replay"| Cassette["SQLite WAL CassetteStore (Milestone 3)"]
+    Proxy -->|"HTTP / SSE upstream (Passthrough & Record)"| Upstream["MockUpstreamServer / LLM Upstream (Milestone 2)"]
     Proxy -.->|"Planned: Stream Firewall"| Guards["Schema Guard & Capability Sandbox (Planned)"]
     Upstream -.->|"Planned: Seeded Faults"| Chaos["Chaos Injector (Planned)"]
 ```
 
-## Implemented Components (Milestones 1–2)
+## Implemented Components (Milestones 1–3)
 
 - **`src/toolgate/models.py`**: Strongly typed Python 3.11+ dataclasses and `StrEnum` definitions covering:
   - OpenAI-compatible chat request, response, tool-call, and streaming chunk payloads (`ChatCompletionRequest`, `ChatCompletionResponse`, `ChatCompletionChunk`, `ToolDefinition`, `ToolCall`).
@@ -34,9 +34,14 @@ flowchart LR
   - Binds ephemeral localhost ports and serves `/health`, `/v1/models`, and streaming/non-streaming `/v1/chat/completions`.
   - Generates deterministic SHA-256-seeded text and schema-aware tool-call completions, plus configurable TTFT/inter-chunk delays, queued scripted responses, raw split-byte SSE injection, and mid-stream drops.
 - **`src/toolgate/proxy.py`**: Async `aiohttp` streaming reverse proxy (`ToolGateProxy`, `ProxyConfig`, `TimingHooks`, `StreamTelemetry`):
+  - Supports `ProxyMode.PASSTHROUGH`, `ProxyMode.RECORD`, and offline `ProxyMode.REPLAY` (with `strict_replay` and configurable `replay_timing_scale`).
   - Forwards `/v1/chat/completions` and auxiliary endpoints with hop-by-hop header filtering and byte-exact SSE streaming passthrough.
-  - Validates incoming SSE streams incrementally via `SSEDecoder` while capturing microsecond TTFT, TPOT, total latency, byte/event counts, and incomplete-frame diagnostics.
+  - Validates incoming SSE streams incrementally via `SSEDecoder` while capturing microsecond TTFT, TPOT, total latency, byte/event counts, cassette hit/miss status, and incomplete-frame diagnostics.
   - Exposes sync/async `TimingHooks` (`on_request_start`, `on_upstream_headers`, `on_first_token`, `on_chunk`, `on_complete`) and bounded per-request telemetry lookup via `X-ToolGate-Request-Id`.
+- **`src/toolgate/cassette_store.py`**: Content-addressed SQLite WAL recorder and offline replay store (`CassetteStore`, `CassetteRecord`, `CassetteSummary`, `CassetteMissError`, `CassetteCorruptionError`, `compute_cassette_key`, `normalize_request_payload`):
+  - Computes canonical SHA-256 keys from recursively normalized message/tool request payloads (key sorting, default normalization, tool-argument JSON canonicalization, while preserving JSON Schema `null` literals).
+  - Persists raw SSE chunk deltas (`CassetteChunk`) with relative millisecond offsets (`offset_ms`) and non-streaming responses atomically in SQLite WAL tables.
+  - Replays byte-identical SSE streams offline with zero upstream sockets and optional timing pacing, failing loudly with `CassetteMissError` / HTTP `404 cassette_miss` on cache misses in strict mode.
 
 ## Setup & Usage
 
@@ -54,32 +59,46 @@ Run the test suite:
 pytest -q
 pytest -q tests/test_sse_codec.py
 pytest -q tests/test_proxy.py
+pytest -q tests/test_cassette_store.py
 ```
 
-Example running the in-process `MockUpstreamServer` and `ToolGateProxy` with `httpx.AsyncClient`:
+Example recording against `MockUpstreamServer` and replaying offline with zero upstream sockets:
 
 ```python
 import asyncio
+from pathlib import Path
 import httpx
-from toolgate import MockUpstreamServer, ProxyConfig, ToolGateProxy, iter_sse_events
+from toolgate import MockUpstreamServer, ProxyConfig, ProxyMode, ToolGateProxy
 
 async def main() -> None:
-    async with MockUpstreamServer() as upstream:
-        async with ToolGateProxy(ProxyConfig(upstream_url=upstream.base_url)) as proxy:
-            payload = {
-                "model": "gpt-4o-mini",
-                "stream": True,
-                "messages": [{"role": "user", "content": "Hello ToolGate"}],
-            }
-            async with httpx.AsyncClient() as client:
-                async with client.stream("POST", proxy.chat_completions_url, json=payload) as resp:
-                    req_id = resp.headers["X-ToolGate-Request-Id"]
-                    chunks = [chunk async for chunk in resp.aiter_bytes()]
+    db_path = Path("cassettes.db")
+    payload = {
+        "model": "gpt-4o-mini",
+        "stream": True,
+        "messages": [{"role": "user", "content": "Hello ToolGate"}],
+    }
 
-            events = list(iter_sse_events(chunks))
-            telemetry = proxy.get_telemetry(req_id)
-            assert events[-1].is_done
-            assert telemetry is not None and telemetry.done_received
+    async with MockUpstreamServer() as upstream:
+        async with ToolGateProxy(
+            ProxyConfig(
+                upstream_url=upstream.base_url,
+                mode=ProxyMode.RECORD,
+                cassette_path=db_path,
+            )
+        ) as rec_proxy:
+            async with httpx.AsyncClient() as client:
+                async with client.stream("POST", rec_proxy.chat_completions_url, json=payload) as resp:
+                    recorded_wire = b"".join([chunk async for chunk in resp.aiter_bytes()])
+
+    # Upstream is now shut down; replay runs completely offline.
+    async with ToolGateProxy(
+        ProxyConfig(mode=ProxyMode.REPLAY, cassette_path=db_path, strict_replay=True)
+    ) as replay_proxy:
+        async with httpx.AsyncClient() as client:
+            async with client.stream("POST", replay_proxy.chat_completions_url, json=payload) as resp:
+                assert resp.headers["X-ToolGate-Cassette-Hit"] == "true"
+                replayed_wire = b"".join([chunk async for chunk in resp.aiter_bytes()])
+                assert replayed_wire == recorded_wire
 
 asyncio.run(main())
 ```
@@ -88,7 +107,7 @@ asyncio.run(main())
 
 1. **Day 1 (Completed):** Core Scaffold, Domain Models & Incremental SSE Codec
 2. **Day 2 (Completed):** Async Streaming Reverse Proxy & In-Process Mock Upstream
-3. **Day 3:** Content-Addressed SQLite Cassette Recorder & Offline Replay
+3. **Day 3 (Completed):** Content-Addressed SQLite Cassette Recorder & Offline Replay
 4. **Day 4:** Incremental Streaming JSON-Argument Parser & Schema Firewall
 5. **Day 5:** Capability Sandbox, Secret Redactor & Budget Circuit Breaker
 6. **Day 6:** Seeded Chaos Fault-Injector for Agent Loop Testing
