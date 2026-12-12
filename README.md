@@ -2,8 +2,8 @@
 
 Deterministic streaming LLM tool-call proxy, schema firewall, and chaos replay harness (`shiva12140/toolgate`).
 
-> **Status — Milestone 3 (Content-Addressed SQLite Cassette Recorder & Offline Replay):**
-> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, and `toolgate.cassette_store`.
+> **Status — Milestone 4 (Incremental Streaming JSON-Argument Parser & Schema Firewall):**
+> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, and `toolgate.schema_guard`.
 
 ## Architecture
 
@@ -13,12 +13,13 @@ flowchart LR
     Proxy -->|"Incremental frame & UTF-8 check"| Codec["SSECodec & SSEDecoder (Milestone 1)"]
     Proxy -->|"Microsecond TTFT / TPOT hooks"| Telemetry["TimingHooks & StreamTelemetry (Milestone 2)"]
     Proxy -->|"SHA-256 record & offline replay"| Cassette["SQLite WAL CassetteStore (Milestone 3)"]
+    Proxy -->|"Incremental JSON & jsonschema firewall"| SchemaGuard["IncrementalJSONParser & SchemaGuard (Milestone 4)"]
     Proxy -->|"HTTP / SSE upstream (Passthrough & Record)"| Upstream["MockUpstreamServer / LLM Upstream (Milestone 2)"]
-    Proxy -.->|"Planned: Stream Firewall"| Guards["Schema Guard & Capability Sandbox (Planned)"]
+    Proxy -.->|"Planned: Capability Rules & Redaction"| Sandbox["Capability Sandbox & Secret Redactor (Planned)"]
     Upstream -.->|"Planned: Seeded Faults"| Chaos["Chaos Injector (Planned)"]
 ```
 
-## Implemented Components (Milestones 1–3)
+## Implemented Components (Milestones 1–4)
 
 - **`src/toolgate/models.py`**: Strongly typed Python 3.11+ dataclasses and `StrEnum` definitions covering:
   - OpenAI-compatible chat request, response, tool-call, and streaming chunk payloads (`ChatCompletionRequest`, `ChatCompletionResponse`, `ChatCompletionChunk`, `ToolDefinition`, `ToolCall`).
@@ -42,6 +43,10 @@ flowchart LR
   - Computes canonical SHA-256 keys from recursively normalized message/tool request payloads (key sorting, default normalization, tool-argument JSON canonicalization, while preserving JSON Schema `null` literals).
   - Persists raw SSE chunk deltas (`CassetteChunk`) with relative millisecond offsets (`offset_ms`) and non-streaming responses atomically in SQLite WAL tables.
   - Replays byte-identical SSE streams offline with zero upstream sockets and optional timing pacing, failing loudly with `CassetteMissError` / HTTP `404 cassette_miss` on cache misses in strict mode.
+- **`src/toolgate/schema_guard.py`**: Incremental streaming JSON-argument state tracker and JSON Schema firewall (`IncrementalJSONParser`, `SchemaGuard`, `SchemaGuardConfig`, `SchemaGuardSession`, `ToolCallStreamValidator`, `SchemaValidationError`, `format_json_path`):
+  - Parses streamed tool-call argument deltas character-by-character per RFC 8259, failing fast mid-stream on malformed escapes, invalid `\uXXXX` hex sequences, trailing commas, leading zeros, unescaped control characters, depth overflows, byte-limit breaches, and trailing garbage.
+  - Detects premature truncation at EOF or `finish_reason` boundaries with exact JSONPath and character offset diagnostics.
+  - Validates completed tool-call arguments with `jsonschema` (`additionalProperties: False` extra-key paths, wrong-type paths, missing `required` keys, `$defs`/`$ref`) and integrates directly with `ToolGateProxy` (`enforce_schema=True`) to block invalid streaming or non-streaming tool calls before delivery or cassette persistence.
 
 ## Setup & Usage
 
@@ -60,6 +65,7 @@ pytest -q
 pytest -q tests/test_sse_codec.py
 pytest -q tests/test_proxy.py
 pytest -q tests/test_cassette_store.py
+pytest -q tests/test_schema_guard.py
 ```
 
 Example recording against `MockUpstreamServer` and replaying offline with zero upstream sockets:
@@ -108,7 +114,7 @@ asyncio.run(main())
 1. **Day 1 (Completed):** Core Scaffold, Domain Models & Incremental SSE Codec
 2. **Day 2 (Completed):** Async Streaming Reverse Proxy & In-Process Mock Upstream
 3. **Day 3 (Completed):** Content-Addressed SQLite Cassette Recorder & Offline Replay
-4. **Day 4:** Incremental Streaming JSON-Argument Parser & Schema Firewall
+4. **Day 4 (Completed):** Incremental Streaming JSON-Argument Parser & Schema Firewall
 5. **Day 5:** Capability Sandbox, Secret Redactor & Budget Circuit Breaker
 6. **Day 6:** Seeded Chaos Fault-Injector for Agent Loop Testing
 7. **Day 7:** TTFT/TPOT Streaming Profiler, Mermaid Emitter & CLI

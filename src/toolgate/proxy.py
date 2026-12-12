@@ -22,9 +22,19 @@ from toolgate.cassette_store import CassetteRecord, CassetteStore
 from toolgate.models import (
     CassetteChunk,
     ChatCompletionRequest,
+    ChatCompletionResponse,
     ProxyMode,
+    SchemaDiagnostic,
+    SchemaValidationResult,
     SSEEvent,
     TimingMetrics,
+)
+from toolgate.schema_guard import (
+    SchemaGuard,
+    SchemaGuardConfig,
+    SchemaGuardSession,
+    diagnostic_to_dict,
+    validation_result_to_dict,
 )
 from toolgate.sse_codec import SSEDecodeError, SSEDecoder, SSEFrameTooLargeError
 
@@ -116,6 +126,7 @@ def _apply_proxy_headers(
     expose_proxy_headers: bool,
     cassette_key: str | None = None,
     cassette_hit: bool | None = None,
+    schema_status: str | None = None,
 ) -> None:
     if not expose_proxy_headers:
         return
@@ -127,6 +138,8 @@ def _apply_proxy_headers(
         filtered["X-ToolGate-Cassette-Key"] = cassette_key
     if cassette_hit is not None:
         filtered["X-ToolGate-Cassette-Hit"] = "true" if cassette_hit else "false"
+    if schema_status is not None:
+        filtered["X-ToolGate-Schema-Status"] = schema_status
 
 
 def _filter_response_headers(
@@ -138,6 +151,7 @@ def _filter_response_headers(
     strip_content_length: bool,
     cassette_key: str | None = None,
     cassette_hit: bool | None = None,
+    schema_status: str | None = None,
 ) -> CIMultiDict[str]:
     filtered: CIMultiDict[str] = CIMultiDict()
     for name, value in _strip_upstream_response_headers(
@@ -151,6 +165,7 @@ def _filter_response_headers(
         expose_proxy_headers=expose_proxy_headers,
         cassette_key=cassette_key,
         cassette_hit=cassette_hit,
+        schema_status=schema_status,
     )
     return filtered
 
@@ -166,6 +181,8 @@ def _json_error(
     expose_proxy_headers: bool = True,
     cassette_key: str | None = None,
     cassette_hit: bool | None = None,
+    schema_status: str | None = None,
+    extra_error_fields: Mapping[str, Any] | None = None,
 ) -> web.Response:
     headers: CIMultiDict[str] = CIMultiDict()
     _apply_proxy_headers(
@@ -175,9 +192,17 @@ def _json_error(
         expose_proxy_headers=expose_proxy_headers,
         cassette_key=cassette_key,
         cassette_hit=cassette_hit,
+        schema_status=schema_status,
     )
+    error_body: dict[str, Any] = {
+        "message": message,
+        "type": error_type,
+        "code": code,
+    }
+    if extra_error_fields:
+        error_body.update(extra_error_fields)
     return web.json_response(
-        {"error": {"message": message, "type": error_type, "code": code}},
+        {"error": error_body},
         status=status,
         headers=headers,
     )
@@ -209,6 +234,8 @@ class ProxyConfig:
     max_frame_bytes: int | None = 16 * 1024 * 1024
     max_telemetry_history: int = 1000
     expose_proxy_headers: bool = True
+    enforce_schema: bool = False
+    schema_guard_config: SchemaGuardConfig | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, ProxyMode):
@@ -244,6 +271,14 @@ class ProxyConfig:
             raise ValueError("ProxyConfig.max_frame_bytes must be > 0")
         if self.max_telemetry_history < 0:
             raise ValueError("ProxyConfig.max_telemetry_history must be >= 0")
+        if not isinstance(self.enforce_schema, bool):
+            raise ValueError("ProxyConfig.enforce_schema must be a bool")
+        if self.schema_guard_config is not None and not isinstance(
+            self.schema_guard_config, SchemaGuardConfig
+        ):
+            raise ValueError(
+                "ProxyConfig.schema_guard_config must be SchemaGuardConfig or None"
+            )
 
 
 @dataclass(slots=True)
@@ -269,6 +304,9 @@ class StreamTelemetry:
     error: str | None = None
     cassette_key: str | None = None
     cassette_hit: bool | None = None
+    schema_blocked: bool = False
+    schema_results: list[SchemaValidationResult] = field(default_factory=list)
+    schema_diagnostics: list[SchemaDiagnostic] = field(default_factory=list)
 
     @property
     def ttft_ms(self) -> float | None:
@@ -316,6 +354,13 @@ class StreamTelemetry:
             "error": self.error,
             "cassette_key": self.cassette_key,
             "cassette_hit": self.cassette_hit,
+            "schema_blocked": self.schema_blocked,
+            "schema_results": [
+                validation_result_to_dict(res) for res in self.schema_results
+            ],
+            "schema_diagnostics": [
+                diagnostic_to_dict(diag) for diag in self.schema_diagnostics
+            ],
         }
 
 
@@ -328,6 +373,7 @@ class TimingHooks:
     on_first_token: Callable[[StreamTelemetry, SSEEvent, int], Any] | None = None
     on_chunk: Callable[[StreamTelemetry, SSEEvent, int], Any] | None = None
     on_complete: Callable[[StreamTelemetry], Any] | None = None
+    on_schema_violation: Callable[[StreamTelemetry, tuple[SchemaDiagnostic, ...]], Any] | None = None
 
 
 class ToolGateProxy:
@@ -339,6 +385,7 @@ class ToolGateProxy:
         *,
         hooks: TimingHooks | None = None,
         cassette_store: CassetteStore | None = None,
+        schema_guard: SchemaGuard | None = None,
     ) -> None:
         if cassette_store is not None and config.cassette_path is not None:
             raise ValueError(
@@ -348,6 +395,7 @@ class ToolGateProxy:
         self.hooks = hooks or TimingHooks()
         self._external_cassette_store = cassette_store
         self._owned_cassette_store: CassetteStore | None = None
+        self._external_schema_guard = schema_guard
         self._app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -360,6 +408,11 @@ class ToolGateProxy:
     def cassette_store(self) -> CassetteStore | None:
         """Active :class:`CassetteStore` bound to this proxy, if any."""
         return self._external_cassette_store or self._owned_cassette_store
+
+    @property
+    def schema_guard(self) -> SchemaGuard | None:
+        """Pre-configured :class:`SchemaGuard` bound to this proxy, if any."""
+        return self._external_schema_guard
 
     @property
     def app(self) -> web.Application:
@@ -653,13 +706,16 @@ class ToolGateProxy:
             telemetry.cassette_key = store.key_for(payload)
 
         await _invoke_hook(self.hooks.on_request_start, telemetry)
+        active_guard = self._resolve_schema_guard(chat_req)
 
         if self.config.mode == ProxyMode.REPLAY:
             assert store is not None and telemetry.cassette_key is not None
             record = store.get(telemetry.cassette_key, strict=False)
             if record is not None:
                 telemetry.cassette_hit = True
-                return await self._serve_replayed_record(request, record, telemetry)
+                return await self._serve_replayed_record(
+                    request, record, telemetry, schema_guard=active_guard
+                )
 
             telemetry.cassette_hit = False
             if self.config.strict_replay or self.config.upstream_url is None:
@@ -712,6 +768,7 @@ class ToolGateProxy:
                         upstream_resp,
                         telemetry,
                         recorded_chunks=recorded_chunks,
+                        schema_guard=active_guard,
                     )
                     if (
                         should_record
@@ -719,6 +776,7 @@ class ToolGateProxy:
                         and recorded_chunks is not None
                         and not telemetry.incomplete_frame
                         and telemetry.error is None
+                        and not telemetry.schema_blocked
                     ):
                         store.record_stream(
                             payload,
@@ -742,6 +800,15 @@ class ToolGateProxy:
                 body = await upstream_resp.read()
                 telemetry.bytes_out = len(body)
                 telemetry.stream_end_us = _now_us()
+                blocked_resp = await self._enforce_non_streaming_schema(
+                    active_guard,
+                    upstream_resp.status,
+                    body,
+                    telemetry,
+                )
+                if blocked_resp is not None:
+                    return blocked_resp
+
                 if should_record and store is not None:
                     store.record_response(
                         payload,
@@ -763,6 +830,7 @@ class ToolGateProxy:
                     strip_content_length=True,
                     cassette_key=telemetry.cassette_key,
                     cassette_hit=telemetry.cassette_hit,
+                    schema_status="passed" if active_guard is not None else None,
                 )
                 await self._finalize_telemetry(telemetry)
                 return web.Response(
@@ -785,6 +853,82 @@ class ToolGateProxy:
                 message=f"Upstream request failed: {exc}",
                 code="upstream_unavailable",
             )
+
+    def _resolve_schema_guard(
+        self, chat_req: ChatCompletionRequest
+    ) -> SchemaGuard | None:
+        if self._external_schema_guard is not None:
+            return self._external_schema_guard
+        if self.config.enforce_schema:
+            return SchemaGuard.from_tools(
+                chat_req.tools, config=self.config.schema_guard_config
+            )
+        return None
+
+    async def _enforce_non_streaming_schema(
+        self,
+        guard: SchemaGuard | None,
+        status_code: int,
+        body: bytes,
+        telemetry: StreamTelemetry,
+    ) -> web.Response | None:
+        if guard is None or not (200 <= status_code < 300):
+            return None
+        try:
+            decoded = json.loads(body.decode("utf-8"))
+            chat_resp = ChatCompletionResponse.from_dict(decoded)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+
+        results = guard.validate_response(chat_resp)
+        telemetry.schema_results = list(results)
+        diags = tuple(diag for res in results for diag in res.diagnostics)
+        if not diags and all(res.valid for res in results):
+            return None
+
+        telemetry.schema_blocked = True
+        telemetry.schema_diagnostics = list(diags)
+        telemetry.status_code = 422
+        telemetry.error = (
+            diags[0].message if diags else "Tool call failed schema validation"
+        )
+        telemetry.stream_end_us = _now_us()
+        await _invoke_hook(self.hooks.on_schema_violation, telemetry, diags)
+        await self._finalize_telemetry(telemetry)
+        return _json_error(
+            telemetry.error,
+            status=422,
+            code="schema_validation_failed",
+            error_type="schema_firewall_error",
+            request_id=telemetry.request_id,
+            mode=self.config.mode,
+            expose_proxy_headers=self.config.expose_proxy_headers,
+            cassette_key=telemetry.cassette_key,
+            cassette_hit=telemetry.cassette_hit,
+            schema_status="blocked",
+            extra_error_fields={
+                "diagnostics": [diagnostic_to_dict(diag) for diag in diags]
+            },
+        )
+
+    async def _abort_on_schema_violation(
+        self,
+        request: web.Request,
+        proxy_resp: web.StreamResponse,
+        telemetry: StreamTelemetry,
+        schema_session: SchemaGuardSession,
+        diagnostics: tuple[SchemaDiagnostic, ...],
+    ) -> web.StreamResponse:
+        telemetry.schema_blocked = True
+        telemetry.schema_diagnostics = list(schema_session.diagnostics)
+        telemetry.schema_results = list(schema_session.results)
+        message = (
+            diagnostics[0].message
+            if diagnostics
+            else "Tool call failed streaming schema validation"
+        )
+        await _invoke_hook(self.hooks.on_schema_violation, telemetry, diagnostics)
+        return self._abort_stream(request, proxy_resp, telemetry, message)
 
     def _abort_stream(
         self,
@@ -810,10 +954,17 @@ class ToolGateProxy:
         raw_chunk: bytes,
         chunk_us: int,
         telemetry: StreamTelemetry,
-    ) -> None:
+        *,
+        schema_session: SchemaGuardSession | None = None,
+    ) -> tuple[SchemaDiagnostic, ...]:
         events = decoder.feed(raw_chunk)
+        schema_diags: list[SchemaDiagnostic] = []
         for event in events:
             telemetry.sse_event_count += 1
+            if schema_session is not None:
+                diags = schema_session.feed_sse_event(event)
+                if diags:
+                    schema_diags.extend(diags)
             if event.is_done:
                 telemetry.done_received = True
                 continue
@@ -825,25 +976,77 @@ class ToolGateProxy:
                     self.hooks.on_first_token, telemetry, event, chunk_us
                 )
             await _invoke_hook(self.hooks.on_chunk, telemetry, event, chunk_us)
+        return tuple(schema_diags)
 
     def _finalize_sse_decoder(
-        self, decoder: SSEDecoder, telemetry: StreamTelemetry
-    ) -> None:
+        self,
+        decoder: SSEDecoder,
+        telemetry: StreamTelemetry,
+        *,
+        schema_session: SchemaGuardSession | None = None,
+    ) -> tuple[SchemaDiagnostic, ...]:
         trailing = decoder.finish()
+        schema_diags: list[SchemaDiagnostic] = []
         for event in trailing:
             telemetry.sse_event_count += 1
+            if schema_session is not None:
+                diags = schema_session.feed_sse_event(event)
+                if diags:
+                    schema_diags.extend(diags)
             if event.is_done:
                 telemetry.done_received = True
+        if schema_session is not None:
+            results = schema_session.finish()
+            telemetry.schema_results = list(results)
+            for res in results:
+                if not res.valid:
+                    schema_diags.extend(res.diagnostics)
+            for diag in schema_session.diagnostics:
+                if diag not in schema_diags:
+                    schema_diags.append(diag)
         telemetry.incomplete_frame = decoder.has_incomplete_frame
         telemetry.stream_end_us = _now_us()
+        return tuple(schema_diags)
 
     async def _serve_replayed_record(
         self,
         request: web.Request,
         record: CassetteRecord,
         telemetry: StreamTelemetry,
+        *,
+        schema_guard: SchemaGuard | None = None,
     ) -> web.StreamResponse:
         telemetry.status_code = record.status_code
+        if not record.is_stream:
+            telemetry.bytes_out = len(record.body)
+            telemetry.stream_end_us = _now_us()
+            blocked_resp = await self._enforce_non_streaming_schema(
+                schema_guard,
+                record.status_code,
+                record.body,
+                telemetry,
+            )
+            if blocked_resp is not None:
+                return blocked_resp
+            resp_headers = _filter_response_headers(
+                record.headers,
+                request_id=telemetry.request_id,
+                mode=self.config.mode,
+                expose_proxy_headers=self.config.expose_proxy_headers,
+                strip_content_length=True,
+                cassette_key=telemetry.cassette_key,
+                cassette_hit=telemetry.cassette_hit,
+                schema_status="passed" if schema_guard is not None else None,
+            )
+            if "Content-Type" not in resp_headers and record.content_type:
+                resp_headers["Content-Type"] = record.content_type
+            await self._finalize_telemetry(telemetry)
+            return web.Response(
+                status=record.status_code,
+                headers=resp_headers,
+                body=record.body,
+            )
+
         resp_headers = _filter_response_headers(
             record.headers,
             request_id=telemetry.request_id,
@@ -856,16 +1059,6 @@ class ToolGateProxy:
         if "Content-Type" not in resp_headers and record.content_type:
             resp_headers["Content-Type"] = record.content_type
 
-        if not record.is_stream:
-            telemetry.bytes_out = len(record.body)
-            telemetry.stream_end_us = _now_us()
-            await self._finalize_telemetry(telemetry)
-            return web.Response(
-                status=record.status_code,
-                headers=resp_headers,
-                body=record.body,
-            )
-
         proxy_resp = web.StreamResponse(
             status=record.status_code,
             headers=resp_headers,
@@ -873,6 +1066,9 @@ class ToolGateProxy:
         await proxy_resp.prepare(request)
 
         decoder = SSEDecoder(max_frame_bytes=self.config.max_frame_bytes)
+        schema_session = (
+            schema_guard.new_session() if schema_guard is not None else None
+        )
         scale = self.config.replay_timing_scale
         origin_us = telemetry.timing.request_start_us
         try:
@@ -884,11 +1080,21 @@ class ToolGateProxy:
                         await asyncio.sleep(remaining_us / 1_000_000.0)
                 chunk_us = _now_us()
                 try:
-                    await self._process_sse_chunk(
-                        decoder, chunk.raw_sse, chunk_us, telemetry
+                    diags = await self._process_sse_chunk(
+                        decoder,
+                        chunk.raw_sse,
+                        chunk_us,
+                        telemetry,
+                        schema_session=schema_session,
                     )
                 except (SSEDecodeError, SSEFrameTooLargeError) as exc:
                     self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                    await self._finalize_telemetry(telemetry)
+                    return proxy_resp
+                if diags and schema_session is not None:
+                    await self._abort_on_schema_violation(
+                        request, proxy_resp, telemetry, schema_session, diags
+                    )
                     await self._finalize_telemetry(telemetry)
                     return proxy_resp
 
@@ -896,9 +1102,17 @@ class ToolGateProxy:
                 telemetry.bytes_out += len(chunk.raw_sse)
 
             try:
-                self._finalize_sse_decoder(decoder, telemetry)
+                eof_diags = self._finalize_sse_decoder(
+                    decoder, telemetry, schema_session=schema_session
+                )
             except SSEDecodeError as exc:
                 self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                await self._finalize_telemetry(telemetry)
+                return proxy_resp
+            if eof_diags and schema_session is not None:
+                await self._abort_on_schema_violation(
+                    request, proxy_resp, telemetry, schema_session, eof_diags
+                )
                 await self._finalize_telemetry(telemetry)
                 return proxy_resp
 
@@ -923,6 +1137,7 @@ class ToolGateProxy:
         telemetry: StreamTelemetry,
         *,
         recorded_chunks: list[CassetteChunk] | None = None,
+        schema_guard: SchemaGuard | None = None,
     ) -> web.StreamResponse:
         resp_headers = _filter_response_headers(
             upstream_resp.headers,
@@ -941,15 +1156,28 @@ class ToolGateProxy:
         await proxy_resp.prepare(request)
 
         decoder = SSEDecoder(max_frame_bytes=self.config.max_frame_bytes)
+        schema_session = (
+            schema_guard.new_session() if schema_guard is not None else None
+        )
         try:
             async for raw_chunk in upstream_resp.content.iter_any():
                 if not raw_chunk:
                     continue
                 chunk_us = _now_us()
                 try:
-                    await self._process_sse_chunk(decoder, raw_chunk, chunk_us, telemetry)
+                    diags = await self._process_sse_chunk(
+                        decoder,
+                        raw_chunk,
+                        chunk_us,
+                        telemetry,
+                        schema_session=schema_session,
+                    )
                 except (SSEDecodeError, SSEFrameTooLargeError) as exc:
                     return self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                if diags and schema_session is not None:
+                    return await self._abort_on_schema_violation(
+                        request, proxy_resp, telemetry, schema_session, diags
+                    )
 
                 if recorded_chunks is not None:
                     offset_ms = max(
@@ -967,9 +1195,15 @@ class ToolGateProxy:
                 telemetry.bytes_out += len(raw_chunk)
 
             try:
-                self._finalize_sse_decoder(decoder, telemetry)
+                eof_diags = self._finalize_sse_decoder(
+                    decoder, telemetry, schema_session=schema_session
+                )
             except SSEDecodeError as exc:
                 return self._abort_stream(request, proxy_resp, telemetry, str(exc))
+            if eof_diags and schema_session is not None:
+                return await self._abort_on_schema_violation(
+                    request, proxy_resp, telemetry, schema_session, eof_diags
+                )
 
             await proxy_resp.write_eof()
             return proxy_resp
