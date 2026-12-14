@@ -425,6 +425,7 @@ class CassetteStore:
         ignore_fields: Iterable[str] = (),
         busy_timeout_ms: int = 5000,
         overwrite: bool = True,
+        redactor: Any | None = None,
     ) -> None:
         if isinstance(busy_timeout_ms, bool) or busy_timeout_ms < 0:
             raise ValueError("busy_timeout_ms must be >= 0")
@@ -436,6 +437,7 @@ class CassetteStore:
         self.ignore_fields = tuple(ignore_fields)
         self.busy_timeout_ms = busy_timeout_ms
         self.overwrite = overwrite
+        self.redactor = redactor
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._journal_mode = ""
@@ -564,6 +566,7 @@ class CassetteStore:
         complete: bool = True,
         metadata: Mapping[str, Any] | None = None,
         overwrite: bool | None = None,
+        cassette_key: str | None = None,
     ) -> CassetteRecord:
         """Persist a streaming SSE response as ordered chunk deltas with relative offsets."""
         normalized = normalize_request_payload(payload, ignore_fields=self.ignore_fields)
@@ -574,7 +577,11 @@ class CassetteStore:
             ensure_ascii=False,
             allow_nan=False,
         )
-        cassette_key = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        resolved_key = (
+            cassette_key
+            if cassette_key is not None
+            else hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        )
         model = normalized.get("model") if isinstance(normalized.get("model"), str) else None
 
         chunk_tuple = tuple(chunks)
@@ -598,7 +605,7 @@ class CassetteStore:
             raise ValueError(f"duration_ms must be >= 0, got {resolved_duration}")
 
         record = CassetteRecord(
-            cassette_key=cassette_key,
+            cassette_key=resolved_key,
             request_json=canonical_json,
             model=model,
             is_stream=True,
@@ -625,6 +632,7 @@ class CassetteStore:
         duration_ms: float = 0.0,
         metadata: Mapping[str, Any] | None = None,
         overwrite: bool | None = None,
+        cassette_key: str | None = None,
     ) -> CassetteRecord:
         """Persist a non-streaming HTTP response body under its canonical SHA-256 key."""
         if not isinstance(body, (bytes, bytearray)):
@@ -640,11 +648,15 @@ class CassetteStore:
             ensure_ascii=False,
             allow_nan=False,
         )
-        cassette_key = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        resolved_key = (
+            cassette_key
+            if cassette_key is not None
+            else hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        )
         model = normalized.get("model") if isinstance(normalized.get("model"), str) else None
 
         record = CassetteRecord(
-            cassette_key=cassette_key,
+            cassette_key=resolved_key,
             request_json=canonical_json,
             model=model,
             is_stream=False,
@@ -667,6 +679,8 @@ class CassetteStore:
         overwrite: bool | None = None,
     ) -> CassetteRecord:
         """Atomically insert or replace a :class:`CassetteRecord` and its chunks."""
+        if self.redactor is not None:
+            record, _ = self.redactor.redact_cassette_record(record)
         allow_overwrite = self.overwrite if overwrite is None else overwrite
         created_at = record.created_at_utc or _utc_now_iso()
         headers_json = json.dumps(

@@ -26,13 +26,13 @@ dependencies = [
     "aiohttp>=3.9",
     "httpx>=0.27",
     "jsonschema>=4.21",
+    "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
-    "PyYAML>=6.0",
 ]
 
 [tool.setuptools.packages.find]

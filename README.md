@@ -2,8 +2,8 @@
 
 Deterministic streaming LLM tool-call proxy, schema firewall, and chaos replay harness (`shiva12140/toolgate`).
 
-> **Status — Milestone 4 (Incremental Streaming JSON-Argument Parser & Schema Firewall):**
-> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, and `toolgate.schema_guard`.
+> **Status — Milestone 5 (Capability Sandbox, Secret Redactor & Budget Circuit Breaker):**
+> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, `toolgate.schema_guard`, and `toolgate.policy_firewall`.
 
 ## Architecture
 
@@ -12,14 +12,14 @@ flowchart LR
     Agent["Agent Client (httpx / OpenAI SDK)"] -->|"POST /v1/chat/completions"| Proxy["ToolGateProxy (Passthrough / Record / Replay)"]
     Proxy -->|"Incremental frame & UTF-8 check"| Codec["SSECodec & SSEDecoder (Milestone 1)"]
     Proxy -->|"Microsecond TTFT / TPOT hooks"| Telemetry["TimingHooks & StreamTelemetry (Milestone 2)"]
+    Proxy -->|"Capability sandbox, redactor & budget breaker"| Firewall["PolicyFirewall & SecretRedactor (Milestone 5)"]
     Proxy -->|"SHA-256 record & offline replay"| Cassette["SQLite WAL CassetteStore (Milestone 3)"]
     Proxy -->|"Incremental JSON & jsonschema firewall"| SchemaGuard["IncrementalJSONParser & SchemaGuard (Milestone 4)"]
     Proxy -->|"HTTP / SSE upstream (Passthrough & Record)"| Upstream["MockUpstreamServer / LLM Upstream (Milestone 2)"]
-    Proxy -.->|"Planned: Capability Rules & Redaction"| Sandbox["Capability Sandbox & Secret Redactor (Planned)"]
     Upstream -.->|"Planned: Seeded Faults"| Chaos["Chaos Injector (Planned)"]
 ```
 
-## Implemented Components (Milestones 1–4)
+## Implemented Components (Milestones 1–5)
 
 - **`src/toolgate/models.py`**: Strongly typed Python 3.11+ dataclasses and `StrEnum` definitions covering:
   - OpenAI-compatible chat request, response, tool-call, and streaming chunk payloads (`ChatCompletionRequest`, `ChatCompletionResponse`, `ChatCompletionChunk`, `ToolDefinition`, `ToolCall`).
@@ -47,6 +47,12 @@ flowchart LR
   - Parses streamed tool-call argument deltas character-by-character per RFC 8259, failing fast mid-stream on malformed escapes, invalid `\uXXXX` hex sequences, trailing commas, leading zeros, unescaped control characters, depth overflows, byte-limit breaches, and trailing garbage.
   - Detects premature truncation at EOF or `finish_reason` boundaries with exact JSONPath and character offset diagnostics.
   - Validates completed tool-call arguments with `jsonschema` (`additionalProperties: False` extra-key paths, wrong-type paths, missing `required` keys, `$defs`/`$ref`) and integrates directly with `ToolGateProxy` (`enforce_schema=True`) to block invalid streaming or non-streaming tool calls before delivery or cassette persistence.
+- **`src/toolgate/policy_firewall.py`**: Capability sandbox, secret redactor, and per-session budget circuit breaker (`PolicyFirewall`, `PolicyFirewallConfig`, `PolicyFirewallSession`, `SecretRedactor`, `BudgetCircuitBreaker`, `load_policy_file`, `load_policy_text`, `load_policy_dict`, `validate_path_value`, `validate_egress_value`):
+  - Loads YAML and JSON capability manifests (`CapabilityPolicy`) enforcing `allowed_tools`/`denied_tools` glob rules, `max_json_depth`, and `max_payload_bytes`.
+  - Blocks filesystem path traversal (`../`, backslash, percent-encoded, null-byte, and symlink escapes) and enforces `allowed_prefixes` on tool arguments.
+  - Enforces outbound egress allow/block domain rules and SSRF private/loopback/metadata IP protections (including IPv6 and numeric/octal/hex IPv4 literals).
+  - Scrubs API keys, GitHub/AWS/Slack/JWT/Bearer tokens, PEM private keys, URL userinfo credentials, and sensitive headers across plain text, JSON, and split SSE chunks before `CassetteStore` persistence.
+  - Meters per-session prompt, completion, total tokens, and tool calls (`X-ToolGate-Session-Id`) with configurable HTTP `429` (`Retry-After`) or `403` circuit-breaker trips.
 
 ## Setup & Usage
 
@@ -66,6 +72,7 @@ pytest -q tests/test_sse_codec.py
 pytest -q tests/test_proxy.py
 pytest -q tests/test_cassette_store.py
 pytest -q tests/test_schema_guard.py
+pytest -q tests/test_policy_firewall.py
 ```
 
 Example recording against `MockUpstreamServer` and replaying offline with zero upstream sockets:
@@ -115,7 +122,7 @@ asyncio.run(main())
 2. **Day 2 (Completed):** Async Streaming Reverse Proxy & In-Process Mock Upstream
 3. **Day 3 (Completed):** Content-Addressed SQLite Cassette Recorder & Offline Replay
 4. **Day 4 (Completed):** Incremental Streaming JSON-Argument Parser & Schema Firewall
-5. **Day 5:** Capability Sandbox, Secret Redactor & Budget Circuit Breaker
+5. **Day 5 (Completed):** Capability Sandbox, Secret Redactor & Budget Circuit Breaker
 6. **Day 6:** Seeded Chaos Fault-Injector for Agent Loop Testing
 7. **Day 7:** TTFT/TPOT Streaming Profiler, Mermaid Emitter & CLI
 8. **Day 8:** End-to-End Integration, Docker Packaging & Benchmark Verification

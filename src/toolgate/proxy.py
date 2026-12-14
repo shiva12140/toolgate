@@ -20,14 +20,23 @@ from multidict import CIMultiDict, CIMultiDictProxy
 
 from toolgate.cassette_store import CassetteRecord, CassetteStore
 from toolgate.models import (
+    CapabilityPolicy,
     CassetteChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    PolicyAction,
+    PolicyDecision,
     ProxyMode,
     SchemaDiagnostic,
     SchemaValidationResult,
     SSEEvent,
     TimingMetrics,
+)
+from toolgate.policy_firewall import (
+    PolicyFirewall,
+    PolicyFirewallConfig,
+    PolicyFirewallSession,
+    policy_decision_to_dict,
 )
 from toolgate.schema_guard import (
     SchemaGuard,
@@ -127,6 +136,10 @@ def _apply_proxy_headers(
     cassette_key: str | None = None,
     cassette_hit: bool | None = None,
     schema_status: str | None = None,
+    policy_status: str | None = None,
+    policy_action: str | None = None,
+    policy_rule: str | None = None,
+    circuit_state: str | None = None,
 ) -> None:
     if not expose_proxy_headers:
         return
@@ -140,6 +153,14 @@ def _apply_proxy_headers(
         filtered["X-ToolGate-Cassette-Hit"] = "true" if cassette_hit else "false"
     if schema_status is not None:
         filtered["X-ToolGate-Schema-Status"] = schema_status
+    if policy_status is not None:
+        filtered["X-ToolGate-Policy-Status"] = policy_status
+    if policy_action is not None:
+        filtered["X-ToolGate-Policy-Action"] = policy_action
+    if policy_rule is not None:
+        filtered["X-ToolGate-Policy-Rule"] = policy_rule
+    if circuit_state is not None:
+        filtered["X-ToolGate-Circuit-State"] = circuit_state
 
 
 def _filter_response_headers(
@@ -152,6 +173,10 @@ def _filter_response_headers(
     cassette_key: str | None = None,
     cassette_hit: bool | None = None,
     schema_status: str | None = None,
+    policy_status: str | None = None,
+    policy_action: str | None = None,
+    policy_rule: str | None = None,
+    circuit_state: str | None = None,
 ) -> CIMultiDict[str]:
     filtered: CIMultiDict[str] = CIMultiDict()
     for name, value in _strip_upstream_response_headers(
@@ -166,6 +191,10 @@ def _filter_response_headers(
         cassette_key=cassette_key,
         cassette_hit=cassette_hit,
         schema_status=schema_status,
+        policy_status=policy_status,
+        policy_action=policy_action,
+        policy_rule=policy_rule,
+        circuit_state=circuit_state,
     )
     return filtered
 
@@ -182,6 +211,11 @@ def _json_error(
     cassette_key: str | None = None,
     cassette_hit: bool | None = None,
     schema_status: str | None = None,
+    policy_status: str | None = None,
+    policy_action: str | None = None,
+    policy_rule: str | None = None,
+    circuit_state: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
     extra_error_fields: Mapping[str, Any] | None = None,
 ) -> web.Response:
     headers: CIMultiDict[str] = CIMultiDict()
@@ -193,7 +227,14 @@ def _json_error(
         cassette_key=cassette_key,
         cassette_hit=cassette_hit,
         schema_status=schema_status,
+        policy_status=policy_status,
+        policy_action=policy_action,
+        policy_rule=policy_rule,
+        circuit_state=circuit_state,
     )
+    if extra_headers:
+        for hdr_name, hdr_val in extra_headers.items():
+            headers[hdr_name] = hdr_val
     error_body: dict[str, Any] = {
         "message": message,
         "type": error_type,
@@ -236,6 +277,11 @@ class ProxyConfig:
     expose_proxy_headers: bool = True
     enforce_schema: bool = False
     schema_guard_config: SchemaGuardConfig | None = None
+    policy: CapabilityPolicy | None = None
+    policy_path: str | Path | None = None
+    enforce_policy: bool = False
+    policy_firewall_config: PolicyFirewallConfig | None = None
+    redact_cassettes: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, ProxyMode):
@@ -279,6 +325,25 @@ class ProxyConfig:
             raise ValueError(
                 "ProxyConfig.schema_guard_config must be SchemaGuardConfig or None"
             )
+        if self.policy is not None and not isinstance(self.policy, CapabilityPolicy):
+            raise ValueError("ProxyConfig.policy must be CapabilityPolicy or None")
+        if self.policy_path is not None and isinstance(self.policy_path, str):
+            if not self.policy_path.strip():
+                raise ValueError("ProxyConfig.policy_path must not be empty")
+        if self.policy is not None and self.policy_path is not None:
+            raise ValueError(
+                "Provide either ProxyConfig.policy or ProxyConfig.policy_path, not both"
+            )
+        if not isinstance(self.enforce_policy, bool):
+            raise ValueError("ProxyConfig.enforce_policy must be a bool")
+        if not isinstance(self.redact_cassettes, bool):
+            raise ValueError("ProxyConfig.redact_cassettes must be a bool")
+        if self.policy_firewall_config is not None and not isinstance(
+            self.policy_firewall_config, PolicyFirewallConfig
+        ):
+            raise ValueError(
+                "ProxyConfig.policy_firewall_config must be PolicyFirewallConfig or None"
+            )
 
 
 @dataclass(slots=True)
@@ -307,6 +372,10 @@ class StreamTelemetry:
     schema_blocked: bool = False
     schema_results: list[SchemaValidationResult] = field(default_factory=list)
     schema_diagnostics: list[SchemaDiagnostic] = field(default_factory=list)
+    session_id: str | None = None
+    policy_blocked: bool = False
+    policy_decisions: list[PolicyDecision] = field(default_factory=list)
+    redacted_fields: list[str] = field(default_factory=list)
 
     @property
     def ttft_ms(self) -> float | None:
@@ -361,6 +430,12 @@ class StreamTelemetry:
             "schema_diagnostics": [
                 diagnostic_to_dict(diag) for diag in self.schema_diagnostics
             ],
+            "session_id": self.session_id,
+            "policy_blocked": self.policy_blocked,
+            "policy_decisions": [
+                policy_decision_to_dict(dec) for dec in self.policy_decisions
+            ],
+            "redacted_fields": list(self.redacted_fields),
         }
 
 
@@ -374,6 +449,7 @@ class TimingHooks:
     on_chunk: Callable[[StreamTelemetry, SSEEvent, int], Any] | None = None
     on_complete: Callable[[StreamTelemetry], Any] | None = None
     on_schema_violation: Callable[[StreamTelemetry, tuple[SchemaDiagnostic, ...]], Any] | None = None
+    on_policy_violation: Callable[[StreamTelemetry, PolicyDecision], Any] | None = None
 
 
 class ToolGateProxy:
@@ -386,16 +462,39 @@ class ToolGateProxy:
         hooks: TimingHooks | None = None,
         cassette_store: CassetteStore | None = None,
         schema_guard: SchemaGuard | None = None,
+        policy_firewall: PolicyFirewall | None = None,
     ) -> None:
         if cassette_store is not None and config.cassette_path is not None:
             raise ValueError(
                 "Provide either ProxyConfig.cassette_path or cassette_store, not both"
+            )
+        if policy_firewall is not None and (
+            config.policy is not None or config.policy_path is not None
+        ):
+            raise ValueError(
+                "Provide either ProxyConfig.policy/policy_path or policy_firewall, not both"
             )
         self.config = config
         self.hooks = hooks or TimingHooks()
         self._external_cassette_store = cassette_store
         self._owned_cassette_store: CassetteStore | None = None
         self._external_schema_guard = schema_guard
+        if policy_firewall is not None:
+            self._policy_firewall: PolicyFirewall | None = policy_firewall
+        elif config.policy is not None:
+            self._policy_firewall = PolicyFirewall(
+                config.policy, config=config.policy_firewall_config
+            )
+        elif config.policy_path is not None:
+            self._policy_firewall = PolicyFirewall.from_file(
+                config.policy_path, config=config.policy_firewall_config
+            )
+        elif config.enforce_policy:
+            self._policy_firewall = PolicyFirewall(
+                CapabilityPolicy(), config=config.policy_firewall_config
+            )
+        else:
+            self._policy_firewall = None
         self._app = self._build_app()
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -413,6 +512,11 @@ class ToolGateProxy:
     def schema_guard(self) -> SchemaGuard | None:
         """Pre-configured :class:`SchemaGuard` bound to this proxy, if any."""
         return self._external_schema_guard
+
+    @property
+    def policy_firewall(self) -> PolicyFirewall | None:
+        """Active :class:`PolicyFirewall` bound to this proxy, if any."""
+        return self._policy_firewall
 
     @property
     def app(self) -> web.Application:
@@ -657,6 +761,12 @@ class ToolGateProxy:
         request_start_us = _now_us()
         request_id = f"tg-{uuid.uuid4().hex[:16]}"
         raw_body = await request.read()
+        session_id = (
+            request.headers.get("X-ToolGate-Session-Id")
+            or request.headers.get("X-Session-Id")
+            or "default"
+        ).strip() or "default"
+        firewall = self._policy_firewall
         telemetry = StreamTelemetry(
             request_id=request_id,
             method=request.method,
@@ -665,6 +775,7 @@ class ToolGateProxy:
             stream=False,
             timing=TimingMetrics(request_start_us=request_start_us),
             bytes_in=len(raw_body),
+            session_id=session_id if firewall is not None else None,
         )
 
         store = self.cassette_store
@@ -675,6 +786,15 @@ class ToolGateProxy:
                 message=f"Unsupported proxy mode '{self.config.mode.value}'",
                 code="unsupported_mode",
             )
+
+        if firewall is not None:
+            size_dec = firewall.budget_breaker.check_payload_bytes(
+                len(raw_body), context="request"
+            )
+            if not size_dec.allowed:
+                return await self._policy_error_response(
+                    telemetry, size_dec, session_id=session_id
+                )
 
         try:
             payload = json.loads(raw_body.decode("utf-8"))
@@ -706,6 +826,16 @@ class ToolGateProxy:
             telemetry.cassette_key = store.key_for(payload)
 
         await _invoke_hook(self.hooks.on_request_start, telemetry)
+
+        if firewall is not None:
+            req_dec = firewall.evaluate_request(
+                chat_req, raw_bytes_len=len(raw_body), session_id=session_id
+            )
+            if not req_dec.allowed:
+                return await self._policy_error_response(
+                    telemetry, req_dec, session_id=session_id
+                )
+
         active_guard = self._resolve_schema_guard(chat_req)
 
         if self.config.mode == ProxyMode.REPLAY:
@@ -714,7 +844,12 @@ class ToolGateProxy:
             if record is not None:
                 telemetry.cassette_hit = True
                 return await self._serve_replayed_record(
-                    request, record, telemetry, schema_guard=active_guard
+                    request,
+                    record,
+                    telemetry,
+                    chat_req=chat_req,
+                    schema_guard=active_guard,
+                    policy_firewall=firewall,
                 )
 
             telemetry.cassette_hit = False
@@ -767,8 +902,10 @@ class ToolGateProxy:
                         request,
                         upstream_resp,
                         telemetry,
+                        chat_req=chat_req,
                         recorded_chunks=recorded_chunks,
                         schema_guard=active_guard,
+                        policy_firewall=firewall,
                     )
                     if (
                         should_record
@@ -777,10 +914,13 @@ class ToolGateProxy:
                         and not telemetry.incomplete_frame
                         and telemetry.error is None
                         and not telemetry.schema_blocked
+                        and not telemetry.policy_blocked
                     ):
-                        store.record_stream(
-                            payload,
-                            recorded_chunks,
+                        self._persist_stream_cassette(
+                            store=store,
+                            firewall=firewall,
+                            payload=payload,
+                            chunks=recorded_chunks,
                             status_code=upstream_resp.status,
                             content_type=upstream_resp.headers.get(
                                 "Content-Type", "text/event-stream; charset=utf-8"
@@ -788,11 +928,7 @@ class ToolGateProxy:
                             headers=_strip_upstream_response_headers(
                                 upstream_resp.headers, strip_content_length=True
                             ),
-                            duration_ms=telemetry.total_ms or 0.0,
-                            metadata={
-                                "done_received": telemetry.done_received,
-                                "sse_event_count": telemetry.sse_event_count,
-                            },
+                            telemetry=telemetry,
                         )
                     await self._finalize_telemetry(telemetry)
                     return proxy_resp
@@ -800,19 +936,24 @@ class ToolGateProxy:
                 body = await upstream_resp.read()
                 telemetry.bytes_out = len(body)
                 telemetry.stream_end_us = _now_us()
-                blocked_resp = await self._enforce_non_streaming_schema(
-                    active_guard,
-                    upstream_resp.status,
-                    body,
-                    telemetry,
+                blocked_resp = await self._enforce_non_streaming_firewalls(
+                    firewall=firewall,
+                    schema_guard=active_guard,
+                    status_code=upstream_resp.status,
+                    body=body,
+                    chat_req=chat_req,
+                    session_id=session_id,
+                    telemetry=telemetry,
                 )
                 if blocked_resp is not None:
                     return blocked_resp
 
                 if should_record and store is not None:
-                    store.record_response(
-                        payload,
-                        body,
+                    self._persist_response_cassette(
+                        store=store,
+                        firewall=firewall,
+                        payload=payload,
+                        body=body,
                         status_code=upstream_resp.status,
                         content_type=upstream_resp.headers.get(
                             "Content-Type", "application/json; charset=utf-8"
@@ -820,8 +961,11 @@ class ToolGateProxy:
                         headers=_strip_upstream_response_headers(
                             upstream_resp.headers, strip_content_length=True
                         ),
-                        duration_ms=telemetry.total_ms or 0.0,
+                        telemetry=telemetry,
                     )
+                policy_status, circuit_state = self._policy_response_meta(
+                    firewall, telemetry, session_id
+                )
                 resp_headers = _filter_response_headers(
                     upstream_resp.headers,
                     request_id=request_id,
@@ -831,6 +975,8 @@ class ToolGateProxy:
                     cassette_key=telemetry.cassette_key,
                     cassette_hit=telemetry.cassette_hit,
                     schema_status="passed" if active_guard is not None else None,
+                    policy_status=policy_status,
+                    circuit_state=circuit_state,
                 )
                 await self._finalize_telemetry(telemetry)
                 return web.Response(
@@ -860,9 +1006,296 @@ class ToolGateProxy:
         if self._external_schema_guard is not None:
             return self._external_schema_guard
         if self.config.enforce_schema:
+            if self._policy_firewall is not None:
+                return SchemaGuard.from_policy(
+                    chat_req.tools,
+                    self._policy_firewall.policy,
+                    config=self.config.schema_guard_config,
+                )
             return SchemaGuard.from_tools(
                 chat_req.tools, config=self.config.schema_guard_config
             )
+        return None
+
+    def _policy_response_meta(
+        self,
+        firewall: PolicyFirewall | None,
+        telemetry: StreamTelemetry,
+        session_id: str,
+    ) -> tuple[str | None, str | None]:
+        if firewall is None:
+            return None, None
+        policy_status = "redacted" if telemetry.redacted_fields else "allowed"
+        circuit_state = (
+            "open" if firewall.session_state(session_id).circuit_open else "closed"
+        )
+        return policy_status, circuit_state
+
+    def _record_redaction_telemetry(
+        self,
+        telemetry: StreamTelemetry,
+        redacted_fields: Sequence[str],
+        matched_rules: Sequence[str],
+    ) -> None:
+        if not redacted_fields and not matched_rules:
+            return
+        for field_path in redacted_fields:
+            if field_path not in telemetry.redacted_fields:
+                telemetry.redacted_fields.append(field_path)
+        telemetry.policy_decisions.append(
+            PolicyDecision(
+                allowed=True,
+                action=PolicyAction.REDACT,
+                reason=f"Redacted {len(telemetry.redacted_fields)} sensitive field(s) before cassette storage",
+                rule=",".join(matched_rules) if matched_rules else "redaction_rules",
+                redacted_fields=tuple(redacted_fields),
+            )
+        )
+
+    def _persist_stream_cassette(
+        self,
+        *,
+        store: CassetteStore,
+        firewall: PolicyFirewall | None,
+        payload: Mapping[str, Any],
+        chunks: Sequence[CassetteChunk],
+        status_code: int,
+        content_type: str,
+        headers: Sequence[tuple[str, str]],
+        telemetry: StreamTelemetry,
+    ) -> None:
+        target_payload: Mapping[str, Any] = payload
+        target_chunks: Sequence[CassetteChunk] = chunks
+        target_headers: Sequence[tuple[str, str]] = headers
+        target_metadata: dict[str, Any] = {
+            "done_received": telemetry.done_received,
+            "sse_event_count": telemetry.sse_event_count,
+        }
+        if firewall is not None and self.config.redact_cassettes:
+            req_res = firewall.redact_request_payload(payload)
+            chunk_res = firewall.redact_sse_chunks(chunks)
+            hdr_res = firewall.redact_headers(headers)
+            meta_res = firewall.redactor.redact_json_value(
+                target_metadata, field_path="$.metadata"
+            )
+            target_payload = req_res.value
+            target_chunks = chunk_res.value
+            target_headers = hdr_res.value
+            target_metadata = meta_res.value
+            combined_fields = (
+                *req_res.redacted_fields,
+                *chunk_res.redacted_fields,
+                *hdr_res.redacted_fields,
+                *meta_res.redacted_fields,
+            )
+            combined_rules = (
+                *req_res.matched_rules,
+                *chunk_res.matched_rules,
+                *hdr_res.matched_rules,
+                *meta_res.matched_rules,
+            )
+            self._record_redaction_telemetry(
+                telemetry, combined_fields, combined_rules
+            )
+        store.record_stream(
+            target_payload,
+            target_chunks,
+            status_code=status_code,
+            content_type=content_type,
+            headers=target_headers,
+            duration_ms=telemetry.total_ms or 0.0,
+            metadata=target_metadata,
+            cassette_key=telemetry.cassette_key,
+        )
+
+    def _persist_response_cassette(
+        self,
+        *,
+        store: CassetteStore,
+        firewall: PolicyFirewall | None,
+        payload: Mapping[str, Any],
+        body: bytes,
+        status_code: int,
+        content_type: str,
+        headers: Sequence[tuple[str, str]],
+        telemetry: StreamTelemetry,
+    ) -> None:
+        target_payload: Mapping[str, Any] = payload
+        target_body = body
+        target_headers: Sequence[tuple[str, str]] = headers
+        if firewall is not None and self.config.redact_cassettes:
+            req_res = firewall.redact_request_payload(payload)
+            body_res = firewall.redact_body(body, content_type=content_type)
+            hdr_res = firewall.redact_headers(headers)
+            target_payload = req_res.value
+            target_body = body_res.value
+            target_headers = hdr_res.value
+            combined_fields = (
+                *req_res.redacted_fields,
+                *body_res.redacted_fields,
+                *hdr_res.redacted_fields,
+            )
+            combined_rules = (
+                *req_res.matched_rules,
+                *body_res.matched_rules,
+                *hdr_res.matched_rules,
+            )
+            self._record_redaction_telemetry(
+                telemetry, combined_fields, combined_rules
+            )
+        store.record_response(
+            target_payload,
+            target_body,
+            status_code=status_code,
+            content_type=content_type,
+            headers=target_headers,
+            duration_ms=telemetry.total_ms or 0.0,
+            cassette_key=telemetry.cassette_key,
+        )
+
+    async def _policy_error_response(
+        self,
+        telemetry: StreamTelemetry,
+        decision: PolicyDecision,
+        *,
+        session_id: str,
+    ) -> web.Response:
+        firewall = self._policy_firewall
+        is_circuit = decision.action == PolicyAction.TRIP_CIRCUIT
+        status = (
+            firewall.config.circuit_breaker_status_code
+            if is_circuit and firewall is not None
+            else 403
+        )
+        code = "budget_circuit_open" if is_circuit else "policy_denied"
+        error_type = "budget_limit_error" if is_circuit else "policy_firewall_error"
+        extra_headers: dict[str, str] | None = None
+        if is_circuit and status == 429 and firewall is not None:
+            extra_headers = {"Retry-After": str(firewall.config.retry_after_seconds)}
+
+        telemetry.policy_blocked = True
+        telemetry.policy_decisions.append(decision)
+        telemetry.status_code = status
+        telemetry.error = decision.reason
+        telemetry.stream_end_us = _now_us()
+        await _invoke_hook(self.hooks.on_policy_violation, telemetry, decision)
+        await self._finalize_telemetry(telemetry)
+        circuit_state = (
+            "open"
+            if firewall is not None and firewall.session_state(session_id).circuit_open
+            else ("open" if is_circuit else "closed")
+        )
+        return _json_error(
+            decision.reason,
+            status=status,
+            code=code,
+            error_type=error_type,
+            request_id=telemetry.request_id,
+            mode=self.config.mode,
+            expose_proxy_headers=self.config.expose_proxy_headers,
+            cassette_key=telemetry.cassette_key,
+            cassette_hit=telemetry.cassette_hit,
+            policy_status="blocked",
+            policy_action=decision.action.value,
+            policy_rule=decision.rule,
+            circuit_state=circuit_state,
+            extra_headers=extra_headers,
+            extra_error_fields={
+                "rule": decision.rule,
+                "decision": policy_decision_to_dict(decision),
+            },
+        )
+
+    async def _enforce_non_streaming_firewalls(
+        self,
+        *,
+        firewall: PolicyFirewall | None,
+        schema_guard: SchemaGuard | None,
+        status_code: int,
+        body: bytes,
+        chat_req: ChatCompletionRequest,
+        session_id: str,
+        telemetry: StreamTelemetry,
+    ) -> web.Response | None:
+        if not (200 <= status_code < 300):
+            return None
+        if firewall is None and schema_guard is None:
+            return None
+        try:
+            decoded = json.loads(body.decode("utf-8"))
+            chat_resp = ChatCompletionResponse.from_dict(decoded)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            if firewall is not None:
+                size_dec = firewall.budget_breaker.check_payload_bytes(
+                    len(body), context="response"
+                )
+                if not size_dec.allowed:
+                    return await self._policy_error_response(
+                        telemetry, size_dec, session_id=session_id
+                    )
+            return None
+
+        if firewall is not None:
+            size_dec = firewall.budget_breaker.check_payload_bytes(
+                len(body), context="response"
+            )
+            if not size_dec.allowed:
+                return await self._policy_error_response(
+                    telemetry, size_dec, session_id=session_id
+                )
+            call_idx = 0
+            for choice in chat_resp.choices:
+                if choice.message is None:
+                    continue
+                for tc in choice.message.tool_calls:
+                    name_dec = firewall.check_tool_name(tc.function.name or "")
+                    if not name_dec.allowed:
+                        return await self._policy_error_response(
+                            telemetry, name_dec, session_id=session_id
+                        )
+                    call_idx += 1
+                    budget_dec = firewall.budget_breaker.check_tool_call(
+                        session_id,
+                        additional_calls=call_idx,
+                        payload_bytes=len(tc.function.arguments.encode("utf-8")),
+                    )
+                    if not budget_dec.allowed:
+                        return await self._policy_error_response(
+                            telemetry, budget_dec, session_id=session_id
+                        )
+
+        schema_resp = await self._enforce_non_streaming_schema(
+            schema_guard,
+            status_code,
+            body,
+            telemetry,
+            parsed_response=chat_resp,
+        )
+        if schema_resp is not None:
+            return schema_resp
+
+        if firewall is not None:
+            resp_dec = firewall.evaluate_response(
+                chat_resp,
+                request=chat_req,
+                session_id=session_id,
+                commit_budget=True,
+            )
+            if not resp_dec.allowed:
+                return await self._policy_error_response(
+                    telemetry, resp_dec, session_id=session_id
+                )
+            state = firewall.session_state(session_id)
+            if state.circuit_open:
+                telemetry.policy_decisions.append(
+                    PolicyDecision(
+                        allowed=False,
+                        action=PolicyAction.TRIP_CIRCUIT,
+                        reason=state.tripped_reason
+                        or f"Session '{session_id}' budget circuit tripped",
+                        rule=state.tripped_rule or "budget.circuit_open",
+                    )
+                )
         return None
 
     async def _enforce_non_streaming_schema(
@@ -871,14 +1304,19 @@ class ToolGateProxy:
         status_code: int,
         body: bytes,
         telemetry: StreamTelemetry,
+        *,
+        parsed_response: ChatCompletionResponse | None = None,
     ) -> web.Response | None:
         if guard is None or not (200 <= status_code < 300):
             return None
-        try:
-            decoded = json.loads(body.decode("utf-8"))
-            chat_resp = ChatCompletionResponse.from_dict(decoded)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            return None
+        if parsed_response is None:
+            try:
+                decoded = json.loads(body.decode("utf-8"))
+                chat_resp = ChatCompletionResponse.from_dict(decoded)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                return None
+        else:
+            chat_resp = parsed_response
 
         results = guard.validate_response(chat_resp)
         telemetry.schema_results = list(results)
@@ -930,6 +1368,23 @@ class ToolGateProxy:
         await _invoke_hook(self.hooks.on_schema_violation, telemetry, diagnostics)
         return self._abort_stream(request, proxy_resp, telemetry, message)
 
+    async def _abort_on_policy_violation(
+        self,
+        request: web.Request,
+        proxy_resp: web.StreamResponse,
+        telemetry: StreamTelemetry,
+        decision: PolicyDecision,
+    ) -> web.StreamResponse:
+        telemetry.policy_blocked = True
+        telemetry.policy_decisions.append(decision)
+        await _invoke_hook(self.hooks.on_policy_violation, telemetry, decision)
+        return self._abort_stream(
+            request,
+            proxy_resp,
+            telemetry,
+            decision.reason or "Tool call blocked by policy firewall",
+        )
+
     def _abort_stream(
         self,
         request: web.Request,
@@ -956,11 +1411,17 @@ class ToolGateProxy:
         telemetry: StreamTelemetry,
         *,
         schema_session: SchemaGuardSession | None = None,
-    ) -> tuple[SchemaDiagnostic, ...]:
+        policy_session: PolicyFirewallSession | None = None,
+    ) -> tuple[tuple[SchemaDiagnostic, ...], PolicyDecision | None]:
         events = decoder.feed(raw_chunk)
         schema_diags: list[SchemaDiagnostic] = []
+        policy_block: PolicyDecision | None = None
         for event in events:
             telemetry.sse_event_count += 1
+            if policy_session is not None and policy_block is None:
+                decision = policy_session.feed_sse_event(event)
+                if not decision.allowed and policy_session.is_blocked:
+                    policy_block = decision
             if schema_session is not None:
                 diags = schema_session.feed_sse_event(event)
                 if diags:
@@ -976,7 +1437,7 @@ class ToolGateProxy:
                     self.hooks.on_first_token, telemetry, event, chunk_us
                 )
             await _invoke_hook(self.hooks.on_chunk, telemetry, event, chunk_us)
-        return tuple(schema_diags)
+        return tuple(schema_diags), policy_block
 
     def _finalize_sse_decoder(
         self,
@@ -984,11 +1445,17 @@ class ToolGateProxy:
         telemetry: StreamTelemetry,
         *,
         schema_session: SchemaGuardSession | None = None,
-    ) -> tuple[SchemaDiagnostic, ...]:
+        policy_session: PolicyFirewallSession | None = None,
+    ) -> tuple[tuple[SchemaDiagnostic, ...], PolicyDecision | None]:
         trailing = decoder.finish()
         schema_diags: list[SchemaDiagnostic] = []
+        policy_block: PolicyDecision | None = None
         for event in trailing:
             telemetry.sse_event_count += 1
+            if policy_session is not None and policy_block is None:
+                decision = policy_session.feed_sse_event(event)
+                if not decision.allowed and policy_session.is_blocked:
+                    policy_block = decision
             if schema_session is not None:
                 diags = schema_session.feed_sse_event(event)
                 if diags:
@@ -1006,7 +1473,18 @@ class ToolGateProxy:
                     schema_diags.append(diag)
         telemetry.incomplete_frame = decoder.has_incomplete_frame
         telemetry.stream_end_us = _now_us()
-        return tuple(schema_diags)
+        if (
+            policy_session is not None
+            and policy_block is None
+            and not telemetry.incomplete_frame
+            and not schema_diags
+        ):
+            final_dec = policy_session.finish()
+            if policy_session.is_blocked:
+                policy_block = final_dec
+            elif final_dec.action == PolicyAction.TRIP_CIRCUIT:
+                telemetry.policy_decisions.append(final_dec)
+        return tuple(schema_diags), policy_block
 
     async def _serve_replayed_record(
         self,
@@ -1014,20 +1492,37 @@ class ToolGateProxy:
         record: CassetteRecord,
         telemetry: StreamTelemetry,
         *,
+        chat_req: ChatCompletionRequest | None = None,
         schema_guard: SchemaGuard | None = None,
+        policy_firewall: PolicyFirewall | None = None,
     ) -> web.StreamResponse:
         telemetry.status_code = record.status_code
+        session_id = telemetry.session_id or "default"
         if not record.is_stream:
             telemetry.bytes_out = len(record.body)
             telemetry.stream_end_us = _now_us()
-            blocked_resp = await self._enforce_non_streaming_schema(
-                schema_guard,
-                record.status_code,
-                record.body,
-                telemetry,
-            )
+            if chat_req is not None:
+                blocked_resp = await self._enforce_non_streaming_firewalls(
+                    firewall=policy_firewall,
+                    schema_guard=schema_guard,
+                    status_code=record.status_code,
+                    body=record.body,
+                    chat_req=chat_req,
+                    session_id=session_id,
+                    telemetry=telemetry,
+                )
+            else:
+                blocked_resp = await self._enforce_non_streaming_schema(
+                    schema_guard,
+                    record.status_code,
+                    record.body,
+                    telemetry,
+                )
             if blocked_resp is not None:
                 return blocked_resp
+            policy_status, circuit_state = self._policy_response_meta(
+                policy_firewall, telemetry, session_id
+            )
             resp_headers = _filter_response_headers(
                 record.headers,
                 request_id=telemetry.request_id,
@@ -1037,6 +1532,8 @@ class ToolGateProxy:
                 cassette_key=telemetry.cassette_key,
                 cassette_hit=telemetry.cassette_hit,
                 schema_status="passed" if schema_guard is not None else None,
+                policy_status=policy_status,
+                circuit_state=circuit_state,
             )
             if "Content-Type" not in resp_headers and record.content_type:
                 resp_headers["Content-Type"] = record.content_type
@@ -1069,6 +1566,11 @@ class ToolGateProxy:
         schema_session = (
             schema_guard.new_session() if schema_guard is not None else None
         )
+        policy_session = (
+            policy_firewall.new_session(session_id=session_id, request=chat_req)
+            if policy_firewall is not None
+            else None
+        )
         scale = self.config.replay_timing_scale
         origin_us = telemetry.timing.request_start_us
         try:
@@ -1080,15 +1582,22 @@ class ToolGateProxy:
                         await asyncio.sleep(remaining_us / 1_000_000.0)
                 chunk_us = _now_us()
                 try:
-                    diags = await self._process_sse_chunk(
+                    diags, policy_block = await self._process_sse_chunk(
                         decoder,
                         chunk.raw_sse,
                         chunk_us,
                         telemetry,
                         schema_session=schema_session,
+                        policy_session=policy_session,
                     )
                 except (SSEDecodeError, SSEFrameTooLargeError) as exc:
                     self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                    await self._finalize_telemetry(telemetry)
+                    return proxy_resp
+                if policy_block is not None:
+                    await self._abort_on_policy_violation(
+                        request, proxy_resp, telemetry, policy_block
+                    )
                     await self._finalize_telemetry(telemetry)
                     return proxy_resp
                 if diags and schema_session is not None:
@@ -1102,11 +1611,20 @@ class ToolGateProxy:
                 telemetry.bytes_out += len(chunk.raw_sse)
 
             try:
-                eof_diags = self._finalize_sse_decoder(
-                    decoder, telemetry, schema_session=schema_session
+                eof_diags, eof_policy_block = self._finalize_sse_decoder(
+                    decoder,
+                    telemetry,
+                    schema_session=schema_session,
+                    policy_session=policy_session,
                 )
             except SSEDecodeError as exc:
                 self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                await self._finalize_telemetry(telemetry)
+                return proxy_resp
+            if eof_policy_block is not None:
+                await self._abort_on_policy_violation(
+                    request, proxy_resp, telemetry, eof_policy_block
+                )
                 await self._finalize_telemetry(telemetry)
                 return proxy_resp
             if eof_diags and schema_session is not None:
@@ -1136,8 +1654,10 @@ class ToolGateProxy:
         upstream_resp: aiohttp.ClientResponse,
         telemetry: StreamTelemetry,
         *,
+        chat_req: ChatCompletionRequest | None = None,
         recorded_chunks: list[CassetteChunk] | None = None,
         schema_guard: SchemaGuard | None = None,
+        policy_firewall: PolicyFirewall | None = None,
     ) -> web.StreamResponse:
         resp_headers = _filter_response_headers(
             upstream_resp.headers,
@@ -1159,21 +1679,32 @@ class ToolGateProxy:
         schema_session = (
             schema_guard.new_session() if schema_guard is not None else None
         )
+        session_id = telemetry.session_id or "default"
+        policy_session = (
+            policy_firewall.new_session(session_id=session_id, request=chat_req)
+            if policy_firewall is not None
+            else None
+        )
         try:
             async for raw_chunk in upstream_resp.content.iter_any():
                 if not raw_chunk:
                     continue
                 chunk_us = _now_us()
                 try:
-                    diags = await self._process_sse_chunk(
+                    diags, policy_block = await self._process_sse_chunk(
                         decoder,
                         raw_chunk,
                         chunk_us,
                         telemetry,
                         schema_session=schema_session,
+                        policy_session=policy_session,
                     )
                 except (SSEDecodeError, SSEFrameTooLargeError) as exc:
                     return self._abort_stream(request, proxy_resp, telemetry, str(exc))
+                if policy_block is not None:
+                    return await self._abort_on_policy_violation(
+                        request, proxy_resp, telemetry, policy_block
+                    )
                 if diags and schema_session is not None:
                     return await self._abort_on_schema_violation(
                         request, proxy_resp, telemetry, schema_session, diags
@@ -1195,11 +1726,18 @@ class ToolGateProxy:
                 telemetry.bytes_out += len(raw_chunk)
 
             try:
-                eof_diags = self._finalize_sse_decoder(
-                    decoder, telemetry, schema_session=schema_session
+                eof_diags, eof_policy_block = self._finalize_sse_decoder(
+                    decoder,
+                    telemetry,
+                    schema_session=schema_session,
+                    policy_session=policy_session,
                 )
             except SSEDecodeError as exc:
                 return self._abort_stream(request, proxy_resp, telemetry, str(exc))
+            if eof_policy_block is not None:
+                return await self._abort_on_policy_violation(
+                    request, proxy_resp, telemetry, eof_policy_block
+                )
             if eof_diags and schema_session is not None:
                 return await self._abort_on_schema_violation(
                     request, proxy_resp, telemetry, schema_session, eof_diags
