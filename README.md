@@ -2,8 +2,8 @@
 
 Deterministic streaming LLM tool-call proxy, schema firewall, and chaos replay harness (`shiva12140/toolgate`).
 
-> **Status — Milestone 6 (Seeded Chaos Fault-Injector for Agent Loop Testing):**
-> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, `toolgate.schema_guard`, `toolgate.policy_firewall`, and `toolgate.chaos`.
+> **Status — Milestone 7 (TTFT/TPOT Streaming Profiler, Mermaid Emitter & CLI):**
+> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, `toolgate.schema_guard`, `toolgate.policy_firewall`, `toolgate.chaos`, `toolgate.bench`, and `toolgate.cli`.
 
 ## Architecture
 
@@ -18,9 +18,10 @@ flowchart LR
     Proxy -->|"HTTP / SSE upstream (Passthrough & Record)"| Upstream["MockUpstreamServer / LLM Upstream (Milestone 2)"]
     Proxy -->|"Seeded fault & canary injection"| Chaos["ChaosInjector & ChaosStreamTransformer (Milestone 6)"]
     Upstream -.->|"attach_chaos_upstream"| Chaos
+    Proxy -->|"TTFT/TPOT, overhead & chaos pass-rate"| Bench["Streaming Profiler & Mermaid Emitter (Milestone 7)"]
 ```
 
-## Implemented Components (Milestones 1–6)
+## Implemented Components (Milestones 1–7)
 
 - **`src/toolgate/models.py`**: Strongly typed Python 3.11+ dataclasses and `StrEnum` definitions covering:
   - OpenAI-compatible chat request, response, tool-call, and streaming chunk payloads (`ChatCompletionRequest`, `ChatCompletionResponse`, `ChatCompletionChunk`, `ToolDefinition`, `ToolCall`).
@@ -58,6 +59,17 @@ flowchart LR
   - Generates deterministic fault sequences from `ChaosConfig.seed` (supporting `reset()` and `deterministic_signature()` comparison) across both proxy-side execution (`ProxyConfig(chaos=...)` / `ToolGateProxy(..., chaos_injector=...)`) and upstream simulation (`attach_chaos_upstream`).
   - Supports HTTP `429` rate-limit bursts (`Retry-After` headers and OpenAI-style error bodies), mid-stream SSE drops (`force_close`, UTF-8-safe `truncate_frame`, `drop_before_done`), corrupted JSON tool arguments (`truncated_json`, `syntax_error`, `invalid_escape`, `trailing_comma`, `wrong_type`, `extra_key`, `missing_required`), injected TTFT/tail-chunk latency spikes, and seeded `TOOLGATE-CANARY-*` prompt-injection payloads in `role="tool"` messages.
   - Prevents chaos-corrupted/dropped streams from polluting `CassetteStore` while recording structured `StreamTelemetry.chaos_faults`, `X-ToolGate-Chaos-Fault` headers, and `TimingHooks.on_chaos_fault` callbacks.
+- **`src/toolgate/bench.py`**: Async TTFT/TPOT streaming profiler, overhead analyzer, chaos-recovery profiler, and Mermaid sequence diagram emitter (`run_benchmark`, `run_chaos_profile`, `BenchmarkConfig`, `BenchmarkResult`, `LatencyStats`, `ProxyOverheadMetrics`, `ChaosRecoveryMetrics`, `emit_mermaid_sequence_diagram`, `render_benchmark_markdown`):
+  - Profiles direct upstream vs. `ToolGateProxy` (`passthrough`, `record`, and offline `replay`) across configurable request counts and concurrency levels.
+  - Computes real microsecond-derived `min`, `mean`, `p50`, `p95`, `p99`, `max`, and `stddev` distributions for client TTFT, TPOT, end-to-end duration, per-request TTFT proxy overhead, and pre-dispatch proxy CPU latency.
+  - Profiles chaos fault injection and retry recovery pass rates across 429 bursts, mid-stream SSE drops, schema-blocked corrupted tool arguments, latency spikes, and canary prompt injections.
+  - Emits annotated Mermaid `sequenceDiagram` outputs, Markdown tables, and JSON reports.
+- **`src/toolgate/cli.py`**: Unified `toolgate` / `python -m toolgate.cli` CLI with five subcommands (`serve`, `replay`, `chaos`, `bench`, `diagram`):
+  - `serve`: Runs `ToolGateProxy` in `passthrough` or `record` mode against `--upstream-url` or `--mock-upstream`, with optional schema, policy, and chaos enforcement.
+  - `replay`: Runs offline `ToolGateProxy` against a SQLite WAL `--cassette` database or inspects/verifies stored cassettes (`--list`, `--verify`).
+  - `chaos`: Runs seeded chaos recovery experiments with optional `--fail-below-pass-rate` CI threshold gates and `--simulate-canary-hijack` testing.
+  - `bench`: Benchmarks TTFT, TPOT, p50/p95/p99 proxy overhead, and chaos recovery pass rates, emitting Markdown, JSON, or Mermaid sequence diagrams.
+  - `diagram`: Emits Mermaid sequence diagrams (`full`, `proxy`, `replay`, `chaos`, `schema`, `firewall`) in Mermaid, Markdown, or JSON format, optionally annotated from `--from-bench` JSON or `--live` mock traces.
 
 ## Setup & Usage
 
@@ -79,6 +91,19 @@ pytest -q tests/test_cassette_store.py
 pytest -q tests/test_schema_guard.py
 pytest -q tests/test_policy_firewall.py
 pytest -q tests/test_chaos.py
+pytest -q tests/test_cli_bench.py
+```
+
+CLI commands (using `python -m toolgate.cli` or `toolgate`):
+
+```bash
+python -m toolgate.cli bench --requests 100 --concurrency 8
+python -m toolgate.cli bench --requests 100 --concurrency 8 --format json --json-out bench.json
+python -m toolgate.cli chaos --seed 42 --requests 25 --concurrency 4 --simulate-canary-hijack
+python -m toolgate.cli diagram --scenario full --from-bench bench.json --format markdown
+python -m toolgate.cli serve --mock-upstream --mode record --cassette cassettes.db --enforce-schema
+python -m toolgate.cli replay --cassette cassettes.db --list
+python -m toolgate.cli replay --cassette cassettes.db --port 8080
 ```
 
 Example recording against `MockUpstreamServer` and replaying offline with zero upstream sockets:
@@ -130,5 +155,5 @@ asyncio.run(main())
 4. **Day 4 (Completed):** Incremental Streaming JSON-Argument Parser & Schema Firewall
 5. **Day 5 (Completed):** Capability Sandbox, Secret Redactor & Budget Circuit Breaker
 6. **Day 6 (Completed):** Seeded Chaos Fault-Injector for Agent Loop Testing
-7. **Day 7:** TTFT/TPOT Streaming Profiler, Mermaid Emitter & CLI
+7. **Day 7 (Completed):** TTFT/TPOT Streaming Profiler, Mermaid Emitter & CLI
 8. **Day 8:** End-to-End Integration, Docker Packaging & Benchmark Verification
