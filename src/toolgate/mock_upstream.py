@@ -60,6 +60,7 @@ class MockResponseSpec:
     json_body: dict[str, Any] | None = None
     ttft_delay_ms: float | None = None
     chunk_delay_ms: float | None = None
+    tail_delay_ms: float | None = None
     chunk_size: int | None = None
     include_done: bool = True
     drop_after_chunks: int | None = None
@@ -72,6 +73,8 @@ class MockResponseSpec:
             raise ValueError("MockResponseSpec.ttft_delay_ms must be >= 0")
         if self.chunk_delay_ms is not None and self.chunk_delay_ms < 0:
             raise ValueError("MockResponseSpec.chunk_delay_ms must be >= 0")
+        if self.tail_delay_ms is not None and self.tail_delay_ms < 0:
+            raise ValueError("MockResponseSpec.tail_delay_ms must be >= 0")
         if self.chunk_size is not None and self.chunk_size < 1:
             raise ValueError("MockResponseSpec.chunk_size must be >= 1")
         if self.drop_after_chunks is not None and self.drop_after_chunks < 0:
@@ -313,6 +316,10 @@ class MockUpstreamServer:
     def clear_responses(self) -> None:
         """Remove all queued scripted responses."""
         self._queued_responses.clear()
+
+    def set_response_factory(self, factory: ResponseFactory | None) -> None:
+        """Install or replace the dynamic response factory for completion requests."""
+        self._response_factory = factory
 
     async def start(self) -> None:
         """Start listening on the configured host and port."""
@@ -655,6 +662,7 @@ class MockUpstreamServer:
             if spec.chunk_delay_ms is not None
             else self.config.chunk_delay_ms
         )
+        tail_delay_ms = spec.tail_delay_ms or 0.0
 
         if spec.status >= 400:
             if ttft_delay_ms > 0:
@@ -671,8 +679,9 @@ class MockUpstreamServer:
             )
 
         if not chat_req.stream:
-            if ttft_delay_ms > 0:
-                await asyncio.sleep(ttft_delay_ms / 1000.0)
+            total_delay_ms = (ttft_delay_ms or 0.0) + tail_delay_ms
+            if total_delay_ms > 0:
+                await asyncio.sleep(total_delay_ms / 1000.0)
             body = spec.json_body or self.build_completion_response(chat_req, spec).to_dict()
             return web.json_response(body, status=spec.status, headers=spec.headers)
 
@@ -689,6 +698,11 @@ class MockUpstreamServer:
         if ttft_delay_ms > 0:
             await asyncio.sleep(ttft_delay_ms / 1000.0)
 
+        tail_target_idx = (
+            len(frames) - 2
+            if spec.include_done and len(frames) >= 2
+            else max(0, len(frames) - 1)
+        )
         sent = 0
         try:
             for idx, frame in enumerate(frames):
@@ -701,6 +715,8 @@ class MockUpstreamServer:
                     break
                 if idx > 0 and chunk_delay_ms > 0:
                     await asyncio.sleep(chunk_delay_ms / 1000.0)
+                if idx == tail_target_idx and tail_delay_ms > 0:
+                    await asyncio.sleep(tail_delay_ms / 1000.0)
                 await stream_resp.write(frame)
                 sent += 1
 

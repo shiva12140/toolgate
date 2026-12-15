@@ -2,8 +2,8 @@
 
 Deterministic streaming LLM tool-call proxy, schema firewall, and chaos replay harness (`shiva12140/toolgate`).
 
-> **Status — Milestone 5 (Capability Sandbox, Secret Redactor & Budget Circuit Breaker):**
-> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, `toolgate.schema_guard`, and `toolgate.policy_firewall`.
+> **Status — Milestone 6 (Seeded Chaos Fault-Injector for Agent Loop Testing):**
+> This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, `toolgate.schema_guard`, `toolgate.policy_firewall`, and `toolgate.chaos`.
 
 ## Architecture
 
@@ -16,10 +16,11 @@ flowchart LR
     Proxy -->|"SHA-256 record & offline replay"| Cassette["SQLite WAL CassetteStore (Milestone 3)"]
     Proxy -->|"Incremental JSON & jsonschema firewall"| SchemaGuard["IncrementalJSONParser & SchemaGuard (Milestone 4)"]
     Proxy -->|"HTTP / SSE upstream (Passthrough & Record)"| Upstream["MockUpstreamServer / LLM Upstream (Milestone 2)"]
-    Upstream -.->|"Planned: Seeded Faults"| Chaos["Chaos Injector (Planned)"]
+    Proxy -->|"Seeded fault & canary injection"| Chaos["ChaosInjector & ChaosStreamTransformer (Milestone 6)"]
+    Upstream -.->|"attach_chaos_upstream"| Chaos
 ```
 
-## Implemented Components (Milestones 1–5)
+## Implemented Components (Milestones 1–6)
 
 - **`src/toolgate/models.py`**: Strongly typed Python 3.11+ dataclasses and `StrEnum` definitions covering:
   - OpenAI-compatible chat request, response, tool-call, and streaming chunk payloads (`ChatCompletionRequest`, `ChatCompletionResponse`, `ChatCompletionChunk`, `ToolDefinition`, `ToolCall`).
@@ -53,6 +54,10 @@ flowchart LR
   - Enforces outbound egress allow/block domain rules and SSRF private/loopback/metadata IP protections (including IPv6 and numeric/octal/hex IPv4 literals).
   - Scrubs API keys, GitHub/AWS/Slack/JWT/Bearer tokens, PEM private keys, URL userinfo credentials, and sensitive headers across plain text, JSON, and split SSE chunks before `CassetteStore` persistence.
   - Meters per-session prompt, completion, total tokens, and tool calls (`X-ToolGate-Session-Id`) with configurable HTTP `429` (`Retry-After`) or `403` circuit-breaker trips.
+- **`src/toolgate/chaos.py`**: Seeded reproducible fault injector (`ChaosInjector`, `ChaosInjectorConfig`, `ChaosRequestPlan`, `ChaosFaultEvent`, `ChaosStreamTransformer`, `attach_chaos_upstream`, `check_canary_leak`):
+  - Generates deterministic fault sequences from `ChaosConfig.seed` (supporting `reset()` and `deterministic_signature()` comparison) across both proxy-side execution (`ProxyConfig(chaos=...)` / `ToolGateProxy(..., chaos_injector=...)`) and upstream simulation (`attach_chaos_upstream`).
+  - Supports HTTP `429` rate-limit bursts (`Retry-After` headers and OpenAI-style error bodies), mid-stream SSE drops (`force_close`, UTF-8-safe `truncate_frame`, `drop_before_done`), corrupted JSON tool arguments (`truncated_json`, `syntax_error`, `invalid_escape`, `trailing_comma`, `wrong_type`, `extra_key`, `missing_required`), injected TTFT/tail-chunk latency spikes, and seeded `TOOLGATE-CANARY-*` prompt-injection payloads in `role="tool"` messages.
+  - Prevents chaos-corrupted/dropped streams from polluting `CassetteStore` while recording structured `StreamTelemetry.chaos_faults`, `X-ToolGate-Chaos-Fault` headers, and `TimingHooks.on_chaos_fault` callbacks.
 
 ## Setup & Usage
 
@@ -73,6 +78,7 @@ pytest -q tests/test_proxy.py
 pytest -q tests/test_cassette_store.py
 pytest -q tests/test_schema_guard.py
 pytest -q tests/test_policy_firewall.py
+pytest -q tests/test_chaos.py
 ```
 
 Example recording against `MockUpstreamServer` and replaying offline with zero upstream sockets:
@@ -123,6 +129,6 @@ asyncio.run(main())
 3. **Day 3 (Completed):** Content-Addressed SQLite Cassette Recorder & Offline Replay
 4. **Day 4 (Completed):** Incremental Streaming JSON-Argument Parser & Schema Firewall
 5. **Day 5 (Completed):** Capability Sandbox, Secret Redactor & Budget Circuit Breaker
-6. **Day 6:** Seeded Chaos Fault-Injector for Agent Loop Testing
+6. **Day 6 (Completed):** Seeded Chaos Fault-Injector for Agent Loop Testing
 7. **Day 7:** TTFT/TPOT Streaming Profiler, Mermaid Emitter & CLI
 8. **Day 8:** End-to-End Integration, Docker Packaging & Benchmark Verification

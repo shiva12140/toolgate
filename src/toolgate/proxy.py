@@ -19,9 +19,20 @@ from aiohttp import web
 from multidict import CIMultiDict, CIMultiDictProxy
 
 from toolgate.cassette_store import CassetteRecord, CassetteStore
+from toolgate.chaos import (
+    ChaosFaultEvent,
+    ChaosInjector,
+    ChaosInjectorConfig,
+    ChaosRequestPlan,
+    ChaosStreamStep,
+    build_rate_limit_headers,
+    chaos_fault_to_dict,
+)
 from toolgate.models import (
     CapabilityPolicy,
     CassetteChunk,
+    ChaosConfig,
+    ChaosFaultType,
     ChatCompletionRequest,
     ChatCompletionResponse,
     PolicyAction,
@@ -140,6 +151,7 @@ def _apply_proxy_headers(
     policy_action: str | None = None,
     policy_rule: str | None = None,
     circuit_state: str | None = None,
+    chaos_fault: str | None = None,
 ) -> None:
     if not expose_proxy_headers:
         return
@@ -161,6 +173,8 @@ def _apply_proxy_headers(
         filtered["X-ToolGate-Policy-Rule"] = policy_rule
     if circuit_state is not None:
         filtered["X-ToolGate-Circuit-State"] = circuit_state
+    if chaos_fault is not None:
+        filtered["X-ToolGate-Chaos-Fault"] = chaos_fault
 
 
 def _filter_response_headers(
@@ -177,6 +191,7 @@ def _filter_response_headers(
     policy_action: str | None = None,
     policy_rule: str | None = None,
     circuit_state: str | None = None,
+    chaos_fault: str | None = None,
 ) -> CIMultiDict[str]:
     filtered: CIMultiDict[str] = CIMultiDict()
     for name, value in _strip_upstream_response_headers(
@@ -195,6 +210,7 @@ def _filter_response_headers(
         policy_action=policy_action,
         policy_rule=policy_rule,
         circuit_state=circuit_state,
+        chaos_fault=chaos_fault,
     )
     return filtered
 
@@ -215,6 +231,7 @@ def _json_error(
     policy_action: str | None = None,
     policy_rule: str | None = None,
     circuit_state: str | None = None,
+    chaos_fault: str | None = None,
     extra_headers: Mapping[str, str] | None = None,
     extra_error_fields: Mapping[str, Any] | None = None,
 ) -> web.Response:
@@ -231,6 +248,7 @@ def _json_error(
         policy_action=policy_action,
         policy_rule=policy_rule,
         circuit_state=circuit_state,
+        chaos_fault=chaos_fault,
     )
     if extra_headers:
         for hdr_name, hdr_val in extra_headers.items():
@@ -247,6 +265,16 @@ def _json_error(
         status=status,
         headers=headers,
     )
+
+
+def _format_chaos_header(events: Sequence[ChaosFaultEvent]) -> str | None:
+    if not events:
+        return None
+    names: list[str] = []
+    for ev in events:
+        if ev.fault_type.value not in names:
+            names.append(ev.fault_type.value)
+    return ",".join(names)
 
 
 async def _invoke_hook(hook: Callable[..., Any] | None, *args: Any) -> None:
@@ -282,6 +310,8 @@ class ProxyConfig:
     enforce_policy: bool = False
     policy_firewall_config: PolicyFirewallConfig | None = None
     redact_cassettes: bool = True
+    chaos: ChaosConfig | None = None
+    chaos_injector_config: ChaosInjectorConfig | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, ProxyMode):
@@ -344,6 +374,14 @@ class ProxyConfig:
             raise ValueError(
                 "ProxyConfig.policy_firewall_config must be PolicyFirewallConfig or None"
             )
+        if self.chaos is not None and not isinstance(self.chaos, ChaosConfig):
+            raise ValueError("ProxyConfig.chaos must be ChaosConfig or None")
+        if self.chaos_injector_config is not None and not isinstance(
+            self.chaos_injector_config, ChaosInjectorConfig
+        ):
+            raise ValueError(
+                "ProxyConfig.chaos_injector_config must be ChaosInjectorConfig or None"
+            )
 
 
 @dataclass(slots=True)
@@ -376,6 +414,7 @@ class StreamTelemetry:
     policy_blocked: bool = False
     policy_decisions: list[PolicyDecision] = field(default_factory=list)
     redacted_fields: list[str] = field(default_factory=list)
+    chaos_faults: list[ChaosFaultEvent] = field(default_factory=list)
 
     @property
     def ttft_ms(self) -> float | None:
@@ -436,6 +475,7 @@ class StreamTelemetry:
                 policy_decision_to_dict(dec) for dec in self.policy_decisions
             ],
             "redacted_fields": list(self.redacted_fields),
+            "chaos_faults": [chaos_fault_to_dict(ev) for ev in self.chaos_faults],
         }
 
 
@@ -450,6 +490,7 @@ class TimingHooks:
     on_complete: Callable[[StreamTelemetry], Any] | None = None
     on_schema_violation: Callable[[StreamTelemetry, tuple[SchemaDiagnostic, ...]], Any] | None = None
     on_policy_violation: Callable[[StreamTelemetry, PolicyDecision], Any] | None = None
+    on_chaos_fault: Callable[[StreamTelemetry, ChaosFaultEvent], Any] | None = None
 
 
 class ToolGateProxy:
@@ -463,6 +504,7 @@ class ToolGateProxy:
         cassette_store: CassetteStore | None = None,
         schema_guard: SchemaGuard | None = None,
         policy_firewall: PolicyFirewall | None = None,
+        chaos_injector: ChaosInjector | None = None,
     ) -> None:
         if cassette_store is not None and config.cassette_path is not None:
             raise ValueError(
@@ -474,11 +516,25 @@ class ToolGateProxy:
             raise ValueError(
                 "Provide either ProxyConfig.policy/policy_path or policy_firewall, not both"
             )
+        if chaos_injector is not None and (
+            config.chaos is not None or config.chaos_injector_config is not None
+        ):
+            raise ValueError(
+                "Provide either ProxyConfig.chaos/chaos_injector_config or chaos_injector, not both"
+            )
         self.config = config
         self.hooks = hooks or TimingHooks()
         self._external_cassette_store = cassette_store
         self._owned_cassette_store: CassetteStore | None = None
         self._external_schema_guard = schema_guard
+        if chaos_injector is not None:
+            self._chaos_injector: ChaosInjector | None = chaos_injector
+        elif config.chaos is not None:
+            self._chaos_injector = ChaosInjector(
+                config.chaos, injector_config=config.chaos_injector_config
+            )
+        else:
+            self._chaos_injector = None
         if policy_firewall is not None:
             self._policy_firewall: PolicyFirewall | None = policy_firewall
         elif config.policy is not None:
@@ -517,6 +573,11 @@ class ToolGateProxy:
     def policy_firewall(self) -> PolicyFirewall | None:
         """Active :class:`PolicyFirewall` bound to this proxy, if any."""
         return self._policy_firewall
+
+    @property
+    def chaos_injector(self) -> ChaosInjector | None:
+        """Active :class:`ChaosInjector` bound to this proxy, if any."""
+        return self._chaos_injector
 
     @property
     def app(self) -> web.Application:
@@ -837,6 +898,24 @@ class ToolGateProxy:
                 )
 
         active_guard = self._resolve_schema_guard(chat_req)
+        active_chaos = (
+            self._chaos_injector
+            if self._chaos_injector is not None and self._chaos_injector.enabled
+            else None
+        )
+        chaos_plan: ChaosRequestPlan | None = None
+        if active_chaos is not None:
+            has_tool_msgs = any(msg.role == "tool" for msg in chat_req.messages)
+            chaos_plan = active_chaos.plan_request(
+                request_id=request_id,
+                is_stream=chat_req.stream,
+                has_tool_messages=has_tool_msgs,
+                record_event=True,
+            )
+            if chaos_plan.rate_limit_event is not None:
+                return await self._chaos_rate_limit_response(
+                    telemetry, chaos_plan.rate_limit_event
+                )
 
         if self.config.mode == ProxyMode.REPLAY:
             assert store is not None and telemetry.cassette_key is not None
@@ -850,6 +929,8 @@ class ToolGateProxy:
                     chat_req=chat_req,
                     schema_guard=active_guard,
                     policy_firewall=firewall,
+                    chaos_injector=active_chaos,
+                    chaos_plan=chaos_plan,
                 )
 
             telemetry.cassette_hit = False
@@ -867,6 +948,23 @@ class ToolGateProxy:
         elif self.config.mode == ProxyMode.RECORD:
             telemetry.cassette_hit = False
 
+        upstream_body = raw_body
+        if (
+            active_chaos is not None
+            and chaos_plan is not None
+            and chaos_plan.canary_event is not None
+        ):
+            mutated_messages, canary_res = active_chaos.inject_tool_messages(
+                payload["messages"], canary_event=chaos_plan.canary_event
+            )
+            if canary_res is not None and canary_res.injected:
+                mutated_payload = dict(payload)
+                mutated_payload["messages"] = mutated_messages
+                upstream_body = json.dumps(
+                    mutated_payload, separators=(",", ":"), ensure_ascii=False
+                ).encode("utf-8")
+                await self._record_chaos_fault(telemetry, chaos_plan.canary_event)
+
         session = self._ensure_client_session()
         fwd_headers = _filter_request_headers(
             request.headers, force_identity_encoding=True
@@ -876,7 +974,7 @@ class ToolGateProxy:
         telemetry.upstream_request_start_us = _now_us()
         try:
             async with session.post(
-                target_url, headers=fwd_headers, data=raw_body
+                target_url, headers=fwd_headers, data=upstream_body
             ) as upstream_resp:
                 telemetry.upstream_headers_us = _now_us()
                 telemetry.status_code = upstream_resp.status
@@ -906,6 +1004,12 @@ class ToolGateProxy:
                         recorded_chunks=recorded_chunks,
                         schema_guard=active_guard,
                         policy_firewall=firewall,
+                        chaos_injector=active_chaos,
+                        chaos_plan=chaos_plan,
+                    )
+                    has_mutating_chaos = any(
+                        ev.fault_type != ChaosFaultType.LATENCY_SPIKE
+                        for ev in telemetry.chaos_faults
                     )
                     if (
                         should_record
@@ -915,6 +1019,7 @@ class ToolGateProxy:
                         and telemetry.error is None
                         and not telemetry.schema_blocked
                         and not telemetry.policy_blocked
+                        and not has_mutating_chaos
                     ):
                         self._persist_stream_cassette(
                             store=store,
@@ -934,6 +1039,17 @@ class ToolGateProxy:
                     return proxy_resp
 
                 body = await upstream_resp.read()
+                if (
+                    active_chaos is not None
+                    and chaos_plan is not None
+                    and 200 <= upstream_resp.status < 300
+                ):
+                    body = await self._apply_non_streaming_chaos(
+                        body=body,
+                        telemetry=telemetry,
+                        chaos_injector=active_chaos,
+                        chaos_plan=chaos_plan,
+                    )
                 telemetry.bytes_out = len(body)
                 telemetry.stream_end_us = _now_us()
                 blocked_resp = await self._enforce_non_streaming_firewalls(
@@ -948,7 +1064,11 @@ class ToolGateProxy:
                 if blocked_resp is not None:
                     return blocked_resp
 
-                if should_record and store is not None:
+                has_mutating_chaos = any(
+                    ev.fault_type != ChaosFaultType.LATENCY_SPIKE
+                    for ev in telemetry.chaos_faults
+                )
+                if should_record and store is not None and not has_mutating_chaos:
                     self._persist_response_cassette(
                         store=store,
                         firewall=firewall,
@@ -977,6 +1097,7 @@ class ToolGateProxy:
                     schema_status="passed" if active_guard is not None else None,
                     policy_status=policy_status,
                     circuit_state=circuit_state,
+                    chaos_fault=_format_chaos_header(telemetry.chaos_faults),
                 )
                 await self._finalize_telemetry(telemetry)
                 return web.Response(
@@ -1486,6 +1607,181 @@ class ToolGateProxy:
                 telemetry.policy_decisions.append(final_dec)
         return tuple(schema_diags), policy_block
 
+    async def _record_chaos_fault(
+        self, telemetry: StreamTelemetry, event: ChaosFaultEvent
+    ) -> None:
+        if event not in telemetry.chaos_faults:
+            telemetry.chaos_faults.append(event)
+            await _invoke_hook(self.hooks.on_chaos_fault, telemetry, event)
+
+    async def _chaos_rate_limit_response(
+        self, telemetry: StreamTelemetry, event: ChaosFaultEvent
+    ) -> web.Response:
+        await self._record_chaos_fault(telemetry, event)
+        status = event.status_code or 429
+        telemetry.status_code = status
+        telemetry.error = event.detail
+        telemetry.stream_end_us = _now_us()
+        await self._finalize_telemetry(telemetry)
+        return _json_error(
+            event.detail,
+            status=status,
+            code="rate_limit_exceeded",
+            error_type="rate_limit_error",
+            request_id=telemetry.request_id,
+            mode=self.config.mode,
+            expose_proxy_headers=self.config.expose_proxy_headers,
+            cassette_key=telemetry.cassette_key,
+            cassette_hit=telemetry.cassette_hit,
+            chaos_fault=event.fault_type.value,
+            extra_headers=build_rate_limit_headers(event),
+            extra_error_fields={"chaos": chaos_fault_to_dict(event)},
+        )
+
+    async def _apply_non_streaming_chaos(
+        self,
+        *,
+        body: bytes,
+        telemetry: StreamTelemetry,
+        chaos_injector: ChaosInjector,
+        chaos_plan: ChaosRequestPlan,
+    ) -> bytes:
+        if chaos_plan.latency_spike_event is not None:
+            delay_ms = chaos_plan.latency_spike_event.delay_ms or 0.0
+            if delay_ms > 0.0:
+                await asyncio.sleep(delay_ms / 1000.0)
+            await self._record_chaos_fault(telemetry, chaos_plan.latency_spike_event)
+
+        if chaos_plan.corrupt_args_event is not None:
+            try:
+                decoded = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                decoded = None
+            if isinstance(decoded, Mapping):
+                updated_dict, applied = chaos_injector.apply_to_response_dict(
+                    decoded, chaos_plan
+                )
+                if applied:
+                    for ev in applied:
+                        await self._record_chaos_fault(telemetry, ev)
+                    return json.dumps(
+                        updated_dict, separators=(",", ":"), ensure_ascii=False
+                    ).encode("utf-8")
+        return body
+
+    async def _emit_sse_bytes(
+        self,
+        request: web.Request,
+        proxy_resp: web.StreamResponse,
+        raw_bytes: bytes,
+        decoder: SSEDecoder,
+        telemetry: StreamTelemetry,
+        *,
+        schema_session: SchemaGuardSession | None,
+        policy_session: PolicyFirewallSession | None,
+        recorded_chunks: list[CassetteChunk] | None = None,
+    ) -> bool:
+        """Process, optionally record, and forward one SSE byte chunk.
+
+        Returns True if the stream was aborted and the caller should stop immediately.
+        """
+        chunk_us = _now_us()
+        try:
+            diags, policy_block = await self._process_sse_chunk(
+                decoder,
+                raw_bytes,
+                chunk_us,
+                telemetry,
+                schema_session=schema_session,
+                policy_session=policy_session,
+            )
+        except (SSEDecodeError, SSEFrameTooLargeError) as exc:
+            self._abort_stream(request, proxy_resp, telemetry, str(exc))
+            return True
+        if policy_block is not None:
+            await self._abort_on_policy_violation(
+                request, proxy_resp, telemetry, policy_block
+            )
+            return True
+        if diags and schema_session is not None:
+            await self._abort_on_schema_violation(
+                request, proxy_resp, telemetry, schema_session, diags
+            )
+            return True
+
+        if recorded_chunks is not None:
+            offset_ms = max(
+                0.0, (chunk_us - telemetry.timing.request_start_us) / 1000.0
+            )
+            recorded_chunks.append(
+                CassetteChunk(
+                    index=len(recorded_chunks),
+                    offset_ms=offset_ms,
+                    raw_sse=raw_bytes,
+                )
+            )
+
+        await proxy_resp.write(raw_bytes)
+        telemetry.bytes_out += len(raw_bytes)
+        return False
+
+    async def _apply_chaos_stream_step(
+        self,
+        request: web.Request,
+        proxy_resp: web.StreamResponse,
+        step: ChaosStreamStep,
+        decoder: SSEDecoder,
+        telemetry: StreamTelemetry,
+        *,
+        schema_session: SchemaGuardSession | None,
+        policy_session: PolicyFirewallSession | None,
+        recorded_chunks: list[CassetteChunk] | None = None,
+    ) -> tuple[bool, bool]:
+        """Apply one ``ChaosStreamStep``, returning ``(stop_loop, finalize_decoder)``."""
+        for ev in step.applied_events:
+            await self._record_chaos_fault(telemetry, ev)
+
+        if step.sleep_before_first_ms > 0.0:
+            await asyncio.sleep(step.sleep_before_first_ms / 1000.0)
+
+        chunks = step.chunks_to_emit
+        if step.sleep_before_tail_ms > 0.0 and len(chunks) <= 1:
+            await asyncio.sleep(step.sleep_before_tail_ms / 1000.0)
+
+        for idx, out_chunk in enumerate(chunks):
+            if (
+                step.sleep_before_tail_ms > 0.0
+                and len(chunks) > 1
+                and idx == len(chunks) - 1
+            ):
+                await asyncio.sleep(step.sleep_before_tail_ms / 1000.0)
+            aborted = await self._emit_sse_bytes(
+                request,
+                proxy_resp,
+                out_chunk,
+                decoder,
+                telemetry,
+                schema_session=schema_session,
+                policy_session=policy_session,
+                recorded_chunks=recorded_chunks,
+            )
+            if aborted:
+                return True, False
+
+        if step.dropped:
+            if step.abort_force_close:
+                self._abort_stream(
+                    request,
+                    proxy_resp,
+                    telemetry,
+                    "Chaos injected mid-stream SSE drop",
+                    force_close=True,
+                )
+                return True, False
+            return True, True
+
+        return False, False
+
     async def _serve_replayed_record(
         self,
         request: web.Request,
@@ -1495,18 +1791,32 @@ class ToolGateProxy:
         chat_req: ChatCompletionRequest | None = None,
         schema_guard: SchemaGuard | None = None,
         policy_firewall: PolicyFirewall | None = None,
+        chaos_injector: ChaosInjector | None = None,
+        chaos_plan: ChaosRequestPlan | None = None,
     ) -> web.StreamResponse:
         telemetry.status_code = record.status_code
         session_id = telemetry.session_id or "default"
         if not record.is_stream:
-            telemetry.bytes_out = len(record.body)
+            body = record.body
+            if (
+                chaos_injector is not None
+                and chaos_plan is not None
+                and 200 <= record.status_code < 300
+            ):
+                body = await self._apply_non_streaming_chaos(
+                    body=body,
+                    telemetry=telemetry,
+                    chaos_injector=chaos_injector,
+                    chaos_plan=chaos_plan,
+                )
+            telemetry.bytes_out = len(body)
             telemetry.stream_end_us = _now_us()
             if chat_req is not None:
                 blocked_resp = await self._enforce_non_streaming_firewalls(
                     firewall=policy_firewall,
                     schema_guard=schema_guard,
                     status_code=record.status_code,
-                    body=record.body,
+                    body=body,
                     chat_req=chat_req,
                     session_id=session_id,
                     telemetry=telemetry,
@@ -1515,7 +1825,7 @@ class ToolGateProxy:
                 blocked_resp = await self._enforce_non_streaming_schema(
                     schema_guard,
                     record.status_code,
-                    record.body,
+                    body,
                     telemetry,
                 )
             if blocked_resp is not None:
@@ -1534,6 +1844,7 @@ class ToolGateProxy:
                 schema_status="passed" if schema_guard is not None else None,
                 policy_status=policy_status,
                 circuit_state=circuit_state,
+                chaos_fault=_format_chaos_header(telemetry.chaos_faults),
             )
             if "Content-Type" not in resp_headers and record.content_type:
                 resp_headers["Content-Type"] = record.content_type
@@ -1541,9 +1852,14 @@ class ToolGateProxy:
             return web.Response(
                 status=record.status_code,
                 headers=resp_headers,
-                body=record.body,
+                body=body,
             )
 
+        chaos_header = (
+            chaos_plan.fault_header_value
+            if chaos_plan is not None and chaos_plan.has_faults
+            else _format_chaos_header(telemetry.chaos_faults)
+        )
         resp_headers = _filter_response_headers(
             record.headers,
             request_id=telemetry.request_id,
@@ -1552,6 +1868,7 @@ class ToolGateProxy:
             strip_content_length=True,
             cassette_key=telemetry.cassette_key,
             cassette_hit=telemetry.cassette_hit,
+            chaos_fault=chaos_header,
         )
         if "Content-Type" not in resp_headers and record.content_type:
             resp_headers["Content-Type"] = record.content_type
@@ -1571,8 +1888,14 @@ class ToolGateProxy:
             if policy_firewall is not None
             else None
         )
+        transformer = (
+            chaos_injector.create_stream_transformer(chaos_plan)
+            if chaos_injector is not None and chaos_plan is not None and chaos_plan.has_faults
+            else None
+        )
         scale = self.config.replay_timing_scale
         origin_us = telemetry.timing.request_start_us
+        dropped_cleanly = False
         try:
             for chunk in record.chunks:
                 if scale > 0.0 and chunk.offset_ms > 0.0:
@@ -1580,35 +1903,51 @@ class ToolGateProxy:
                     remaining_us = target_us - _now_us()
                     if remaining_us > 0:
                         await asyncio.sleep(remaining_us / 1_000_000.0)
-                chunk_us = _now_us()
-                try:
-                    diags, policy_block = await self._process_sse_chunk(
+                if transformer is not None:
+                    step = transformer.feed(chunk.raw_sse)
+                    stop_loop, finalize_dec = await self._apply_chaos_stream_step(
+                        request,
+                        proxy_resp,
+                        step,
                         decoder,
-                        chunk.raw_sse,
-                        chunk_us,
                         telemetry,
                         schema_session=schema_session,
                         policy_session=policy_session,
                     )
-                except (SSEDecodeError, SSEFrameTooLargeError) as exc:
-                    self._abort_stream(request, proxy_resp, telemetry, str(exc))
-                    await self._finalize_telemetry(telemetry)
-                    return proxy_resp
-                if policy_block is not None:
-                    await self._abort_on_policy_violation(
-                        request, proxy_resp, telemetry, policy_block
+                    if stop_loop:
+                        if not finalize_dec:
+                            await self._finalize_telemetry(telemetry)
+                            return proxy_resp
+                        dropped_cleanly = True
+                        break
+                else:
+                    aborted = await self._emit_sse_bytes(
+                        request,
+                        proxy_resp,
+                        chunk.raw_sse,
+                        decoder,
+                        telemetry,
+                        schema_session=schema_session,
+                        policy_session=policy_session,
                     )
-                    await self._finalize_telemetry(telemetry)
-                    return proxy_resp
-                if diags and schema_session is not None:
-                    await self._abort_on_schema_violation(
-                        request, proxy_resp, telemetry, schema_session, diags
-                    )
-                    await self._finalize_telemetry(telemetry)
-                    return proxy_resp
+                    if aborted:
+                        await self._finalize_telemetry(telemetry)
+                        return proxy_resp
 
-                await proxy_resp.write(chunk.raw_sse)
-                telemetry.bytes_out += len(chunk.raw_sse)
+            if transformer is not None and not dropped_cleanly:
+                finish_step = transformer.finish()
+                stop_loop, finalize_dec = await self._apply_chaos_stream_step(
+                    request,
+                    proxy_resp,
+                    finish_step,
+                    decoder,
+                    telemetry,
+                    schema_session=schema_session,
+                    policy_session=policy_session,
+                )
+                if stop_loop and not finalize_dec:
+                    await self._finalize_telemetry(telemetry)
+                    return proxy_resp
 
             try:
                 eof_diags, eof_policy_block = self._finalize_sse_decoder(
@@ -1658,7 +1997,14 @@ class ToolGateProxy:
         recorded_chunks: list[CassetteChunk] | None = None,
         schema_guard: SchemaGuard | None = None,
         policy_firewall: PolicyFirewall | None = None,
+        chaos_injector: ChaosInjector | None = None,
+        chaos_plan: ChaosRequestPlan | None = None,
     ) -> web.StreamResponse:
+        chaos_header = (
+            chaos_plan.fault_header_value
+            if chaos_plan is not None and chaos_plan.has_faults
+            else _format_chaos_header(telemetry.chaos_faults)
+        )
         resp_headers = _filter_response_headers(
             upstream_resp.headers,
             request_id=telemetry.request_id,
@@ -1667,6 +2013,7 @@ class ToolGateProxy:
             strip_content_length=True,
             cassette_key=telemetry.cassette_key,
             cassette_hit=telemetry.cassette_hit,
+            chaos_fault=chaos_header,
         )
         proxy_resp = web.StreamResponse(
             status=upstream_resp.status,
@@ -1685,45 +2032,61 @@ class ToolGateProxy:
             if policy_firewall is not None
             else None
         )
+        transformer = (
+            chaos_injector.create_stream_transformer(chaos_plan)
+            if chaos_injector is not None and chaos_plan is not None and chaos_plan.has_faults
+            else None
+        )
+        dropped_cleanly = False
         try:
             async for raw_chunk in upstream_resp.content.iter_any():
                 if not raw_chunk:
                     continue
-                chunk_us = _now_us()
-                try:
-                    diags, policy_block = await self._process_sse_chunk(
+                if transformer is not None:
+                    step = transformer.feed(raw_chunk)
+                    stop_loop, finalize_dec = await self._apply_chaos_stream_step(
+                        request,
+                        proxy_resp,
+                        step,
                         decoder,
-                        raw_chunk,
-                        chunk_us,
                         telemetry,
                         schema_session=schema_session,
                         policy_session=policy_session,
+                        recorded_chunks=recorded_chunks,
                     )
-                except (SSEDecodeError, SSEFrameTooLargeError) as exc:
-                    return self._abort_stream(request, proxy_resp, telemetry, str(exc))
-                if policy_block is not None:
-                    return await self._abort_on_policy_violation(
-                        request, proxy_resp, telemetry, policy_block
+                    if stop_loop:
+                        if not finalize_dec:
+                            return proxy_resp
+                        dropped_cleanly = True
+                        break
+                else:
+                    aborted = await self._emit_sse_bytes(
+                        request,
+                        proxy_resp,
+                        raw_chunk,
+                        decoder,
+                        telemetry,
+                        schema_session=schema_session,
+                        policy_session=policy_session,
+                        recorded_chunks=recorded_chunks,
                     )
-                if diags and schema_session is not None:
-                    return await self._abort_on_schema_violation(
-                        request, proxy_resp, telemetry, schema_session, diags
-                    )
+                    if aborted:
+                        return proxy_resp
 
-                if recorded_chunks is not None:
-                    offset_ms = max(
-                        0.0, (chunk_us - telemetry.timing.request_start_us) / 1000.0
-                    )
-                    recorded_chunks.append(
-                        CassetteChunk(
-                            index=len(recorded_chunks),
-                            offset_ms=offset_ms,
-                            raw_sse=raw_chunk,
-                        )
-                    )
-
-                await proxy_resp.write(raw_chunk)
-                telemetry.bytes_out += len(raw_chunk)
+            if transformer is not None and not dropped_cleanly:
+                finish_step = transformer.finish()
+                stop_loop, finalize_dec = await self._apply_chaos_stream_step(
+                    request,
+                    proxy_resp,
+                    finish_step,
+                    decoder,
+                    telemetry,
+                    schema_session=schema_session,
+                    policy_session=policy_session,
+                    recorded_chunks=recorded_chunks,
+                )
+                if stop_loop and not finalize_dec:
+                    return proxy_resp
 
             try:
                 eof_diags, eof_policy_block = self._finalize_sse_decoder(
