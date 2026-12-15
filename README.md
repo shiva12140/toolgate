@@ -1,6 +1,6 @@
 # ToolGate
 
-Deterministic streaming LLM tool-call proxy, schema firewall, and chaos replay harness (`shiva12140/toolgate`).
+Deterministic streaming LLM tool-call proxy, schema firewall, and chaos replay harness (`shivaaa-git/toolgate`).
 
 > **Status — Milestone 7 (TTFT/TPOT Streaming Profiler, Mermaid Emitter & CLI):**
 > This repository is being built incrementally. Currently implemented modules are `toolgate.models`, `toolgate.sse_codec`, `toolgate.mock_upstream`, `toolgate.proxy`, `toolgate.cassette_store`, `toolgate.schema_guard`, `toolgate.policy_firewall`, `toolgate.chaos`, `toolgate.bench`, and `toolgate.cli`.

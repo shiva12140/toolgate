@@ -9,7 +9,7 @@ description = "Deterministic streaming LLM tool-call proxy, schema firewall, and
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "shiva12140" }]
+authors = [{ name = "shivaaa-git" }]
 keywords = ["llm", "proxy", "sse", "jsonschema", "chaos-testing", "replay"]
 classifiers = [
     "Development Status :: 3 - Alpha",
